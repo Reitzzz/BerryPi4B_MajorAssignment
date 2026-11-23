@@ -13,7 +13,7 @@ python -m pip install -r requirements.txt
 jupyter lab notebooks/transport_blackbox.ipynb
 ```
 
-在 JupyterLab 中选择「运行 → 运行所有单元格」。默认演示回放 24 秒的运输数据，验收单元应显示 25/25 个合成场景通过。第 10 秒和第 18 秒分别产生冲击后持续倾斜、未授权开箱后温升的组合告警。运行输出中的 `evidence.zip` 包含报告、原始数据、曲线及 SQLite 数据库。
+在 JupyterLab 中选择「运行 → 运行所有单元格」。默认演示回放 24 秒的运输数据，验收单元应显示 38/38 个合成场景通过。第 10 秒和第 18 秒分别产生冲击后持续倾斜、未授权开箱后温升的组合告警。运行输出中的 `evidence.zip` 包含报告、原始数据、曲线及 SQLite 数据库。
 
 ## 项目资料
 
