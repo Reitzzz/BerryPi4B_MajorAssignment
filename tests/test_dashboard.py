@@ -44,6 +44,12 @@ status_view(Path({str(data_dir)!r}), SimpleNamespace(identify=lambda _: "shipper
                     writer.finish(False)
                     writer.thread.join(timeout=5)
 
+            app.session_state["history_to_select"] = trip_id
+            app.run()
+            self.assertFalse(app.exception)
+            self.assertEqual(app.selectbox[-1].value, trip_id)
+            self.assertFalse(app.error)
+
 
 class DashboardStartTest(unittest.TestCase):
     def setUp(self):
@@ -82,6 +88,6 @@ new_trip(Path("."), "unit-test-session")
         self.request.side_effect = [TimeoutError(), {"ok": True, "status": "INTERRUPTED"}, TimeoutError()]
         original = self.start()
         self.assertEqual(self.start(), original)
-        self.assertEqual(self.app.session_state["selected_history"], original)
+        self.assertEqual(self.app.session_state["history_to_select"], original)
         self.assertIn("记录中断", self.app.session_state["command_message"][1])
         self.assertNotEqual(self.start(), original)

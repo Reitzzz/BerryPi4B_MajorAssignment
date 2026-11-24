@@ -111,7 +111,7 @@ def new_trip(data_dir, token):
         if result["ok"]:
             status = result["status"]
             if status in ("COMPLETED", "INTERRUPTED"):
-                st.session_state["selected_history"] = trip_id
+                st.session_state["history_to_select"] = trip_id
                 st.session_state["command_message"] = True, f"上次发运的行程{STATUS_NAMES[status]}。"
             st.rerun()
 
@@ -134,7 +134,7 @@ def live_controls(data_dir, token, actor, trip, sample):
             with st.spinner("正在提交末批采样并生成证据包…"):
                 result = send(data_dir, token, "end", trip_id=trip_id)
             if result["ok"]:
-                st.session_state["selected_history"] = trip_id
+                st.session_state["history_to_select"] = trip_id
                 st.session_state["command_message"] = True, "行程已完成，证据包可在运输记录下载。"
                 st.rerun()
     elif st.button("允许本趟开盖一次", type="primary", width="stretch"):
@@ -213,6 +213,9 @@ def show_history(data_dir, token, actor, trips):
         time_label = f"{started[:16].replace('T', ' ')} UTC" if started else "时间未知"
         return f"{time_label} · {trip_id[:11]} · {STATUS_NAMES.get(trip.get('status'), '离线回放')}"
 
+    preferred = st.session_state.pop("history_to_select", None)
+    if preferred in finished:
+        st.session_state["selected_history"] = preferred
     selected = st.selectbox("选择行程", list(finished), format_func=label, key="selected_history")
     trip = finished[selected]
     path = trip_path(data_dir, selected)
