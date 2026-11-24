@@ -17,7 +17,7 @@ from .engine import DebouncedSwitch, Frame, Settings, TripMonitor
 from .inputs import DEMO_SCENARIO, UPRIGHT, value_at
 from .storage import (
     Record, TripWriter, archive_trip, open_readonly, own_data_dir,
-    read_trip, recover_interrupted, scenario_name, settings_from_trip, trip_path,
+    read_trip, recover_interrupted, scenario_from_trip, settings_from_trip, trip_path,
 )
 
 
@@ -107,7 +107,7 @@ class Collector:
         if path.exists():
             with closing(open_readonly(path)) as db:
                 trip = read_trip(db)
-                if trip["name"] != scenario_name(command.scenario) or command.settings != settings_from_trip(trip):
+                if scenario_from_trip(trip) != command.scenario or command.settings != settings_from_trip(trip):
                     raise Rejected("该行程编号已用于不同的发运配置")
                 reply.set_result({"ok": True, "status": trip["status"], "trip_id": command.trip_id})
                 return

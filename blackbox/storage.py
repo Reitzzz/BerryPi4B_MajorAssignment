@@ -25,6 +25,14 @@ def scenario_name(scenario):
     return "固定行程回放" if scenario == "demo" else "手动仿真"
 
 
+def scenario_from_trip(trip):
+    if "scenario" in trip.keys():
+        return trip["scenario"]
+    if trip["source"] == "simulator":
+        return {"手动仿真": "manual", "固定行程回放": "demo"}.get(trip["name"])
+    return None
+
+
 def settings_from_trip(trip):
     return Settings(**json.loads(trip["settings_json"]))
 
@@ -169,13 +177,15 @@ class TripWriter:
             for column in (
                 "status TEXT NOT NULL", "started_utc TEXT NOT NULL", "ended_utc TEXT",
                 "last_commit_utc TEXT", "last_t_ms INTEGER", "sign_requested INTEGER NOT NULL DEFAULT 0",
-                "grant_until_ms INTEGER", "error TEXT",
+                "grant_until_ms INTEGER", "error TEXT", "scenario TEXT NOT NULL",
             ):
                 db.execute(f"ALTER TABLE trip ADD COLUMN {column}")
             db.execute("PRAGMA user_version=1")
             db.execute(
-                "INSERT INTO trip (id, name, source, settings_json, status, started_utc) VALUES (?, ?, ?, ?, ?, ?)",
-                (self.trip_id, scenario_name(self.scenario), "simulator", json.dumps(asdict(self.settings)), "RUNNING", utc_now()),
+                """INSERT INTO trip (id, name, source, settings_json, status, started_utc, scenario)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (self.trip_id, scenario_name(self.scenario), "simulator", json.dumps(asdict(self.settings)),
+                 "RUNNING", utc_now(), self.scenario),
             )
 
     def write_batch(self, db, batch):

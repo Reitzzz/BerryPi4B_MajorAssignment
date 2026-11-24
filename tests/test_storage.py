@@ -3,11 +3,14 @@ from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 from blackbox.engine import Settings
 from blackbox.evidence import SCHEMA
-from blackbox.storage import TripWriter, list_trips, own_data_dir, recover_interrupted, trip_path
+from blackbox.storage import (
+    TripWriter, list_trips, open_readonly, own_data_dir, read_trip, recover_interrupted, scenario_from_trip, trip_path,
+)
 
 
 class TripStorageTest(unittest.TestCase):
@@ -58,3 +61,27 @@ class TripStorageTest(unittest.TestCase):
                            (trip_id, "回放", "synthetic", replayed_utc))
         trips = list_trips(self.data_dir)
         self.assertEqual([trip["replayed_utc"] for trip in trips], ["2026-11-23T12:00:00+00:00", None])
+
+    def test_mode_is_stored_independently_of_name(self):
+        trip_id, path = self.new_path()
+        with own_data_dir(self.data_dir), patch("blackbox.storage.scenario_name", return_value="任意展示文案"):
+            writer = TripWriter(path, trip_id, Settings(), "manual")
+            writer.ready.result(timeout=5)
+            writer.finish(False)
+            writer.thread.join(timeout=5)
+
+        with closing(open_readonly(path)) as db:
+            trip = read_trip(db)
+            self.assertEqual(trip["name"], "任意展示文案")
+            self.assertEqual(trip["scenario"], "manual")
+
+    def test_legacy_simulation_modes_follow_names_saved_by_the_old_writer(self):
+        trip_id, path = self.new_path()
+        path.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(path)) as db, db:
+            db.executescript(SCHEMA)
+            db.execute("PRAGMA user_version=1")
+            db.execute("INSERT INTO trip (id, name, source) VALUES (?, ?, ?)",
+                       (trip_id, "固定行程回放", "simulator"))
+        with closing(open_readonly(path)) as db, patch("blackbox.storage.scenario_name", return_value="新名称"):
+            self.assertEqual(scenario_from_trip(read_trip(db)), "demo")

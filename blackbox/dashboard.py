@@ -10,7 +10,7 @@ import streamlit as st
 from blackbox.accounts import Accounts, ROLES, SESSION_SECONDS
 from blackbox.control import request, socket_path
 from blackbox.engine import Settings
-from blackbox.storage import list_trips, open_readonly, settings_from_trip, trip_path
+from blackbox.storage import list_trips, open_readonly, scenario_from_trip, settings_from_trip, trip_path
 
 
 COOKIE = "berrypi_blackbox_session"
@@ -110,7 +110,8 @@ def new_trip(data_dir, token):
 def live_controls(data_dir, token, actor, trip, sample):
     trip_id = trip["id"]
     if actor == "shipper":
-        if trip["name"] == "手动仿真":
+        scenario = scenario_from_trip(trip)
+        if scenario == "manual":
             st.subheader("模拟箱端")
             lid, button = st.columns(2)
             opened = sample is not None and sample["phase"] in ("OPEN_OK", "OPEN", "OPEN_UNKNOWN")
@@ -118,7 +119,7 @@ def live_controls(data_dir, token, actor, trip, sample):
                 send(data_dir, token, "set_lid", trip_id=trip_id, open=not opened)
             if button.button("模拟按箱上按钮", width="stretch"):
                 send(data_dir, token, "press_button", trip_id=trip_id)
-        else:
+        elif scenario == "demo":
             st.caption("固定回放运行约 24 秒。输入走完后可结束运输。")
         if st.button("结束运输", width="stretch"):
             with st.spinner("正在提交末批采样并生成证据包…"):
