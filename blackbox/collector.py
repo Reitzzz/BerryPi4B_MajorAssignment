@@ -83,6 +83,7 @@ class Collector:
         self.lid_open = False
         self.button_until = 0.0
         self.preflight = DebouncedSwitch()
+        self.pending_lid = None
         self.active = None
         self.output = SimulatedOutput()
 
@@ -145,8 +146,10 @@ class Collector:
             return None
         if self.active is None:
             if command.action == "set_lid" and command.trip_id is None:
+                if self.pending_lid is not None:
+                    self.pending_lid.set_result({"ok": False, "message": "箱盖指令已被后续操作替换"})
                 self.lid_open = command.lid_open
-                reply.set_result({"ok": True})
+                self.pending_lid = reply
                 return None
             raise Rejected("当前没有行程")
         if command.trip_id != self.active.trip_id or self.active.writer.stopping.is_set():
@@ -164,6 +167,9 @@ class Collector:
 
     def tick(self, now):
         self.preflight.update(int(now * 1000), self.lid_open, PREFLIGHT_SETTINGS)
+        if self.pending_lid is not None and self.preflight.value is self.lid_open:
+            self.pending_lid.set_result({"ok": True})
+            self.pending_lid = None
         active = self.active
         if active is not None and self.check_writer(active):
             self.active = None
@@ -247,6 +253,8 @@ class Collector:
                 self.stop.wait(max(0, PERIOD - (monotonic() - now)))
         finally:
             self.output.set("OFF")
+            if self.pending_lid is not None:
+                self.pending_lid.set_result({"ok": False, "message": "采集进程已停止"})
             if self.active is not None:
                 writer = self.active.writer
                 writer.finish(False, "采集进程停止")

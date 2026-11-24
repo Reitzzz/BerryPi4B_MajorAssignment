@@ -1,0 +1,275 @@
+from contextlib import closing
+from datetime import datetime, timezone
+import os
+from pathlib import Path
+import sqlite3
+from uuid import uuid4
+
+import streamlit as st
+
+from blackbox.accounts import Accounts, ROLES, SESSION_SECONDS
+from blackbox.control import request, socket_path
+from blackbox.engine import Settings
+from blackbox.storage import list_trips, open_readonly, settings_from_trip, trip_path
+
+
+COOKIE = "berrypi_blackbox_session"
+DEFAULTS = Settings()
+STATUS_NAMES = {"RUNNING": "运输中", "COMPLETED": "已完成", "INTERRUPTED": "记录中断"}
+PHASE_NAMES = {
+    "ARMED": "箱盖已合",
+    "AUTHORIZED": "一次开盖许可有效",
+    "OPEN_OK": "许可已使用",
+    "OPEN": "无许可开盖",
+    "LID_UNKNOWN": "等待确认箱盖",
+    "OPEN_UNKNOWN": "箱盖已开 · 开盖时刻未知",
+}
+LED_NAMES = {"OFF": "熄灭", "GREEN": "绿灯", "BLUE": "蓝灯", "YELLOW": "黄灯", "RED_FLASH": "红灯闪烁"}
+
+
+@st.cache_resource
+def load_accounts(data_dir):
+    return Accounts.load(data_dir)
+
+
+def write_session_cookie(token):
+    component = st.components.v2.component(
+        "berrypi_session",
+        html='<p role="status" hidden>请允许此站点保存会话 Cookie。</p>',
+        js="""
+        export default function({data, parentElement}) {
+            const {name, token, age} = data;
+            const secure = window.location.protocol === "https:" ? "; Secure" : "";
+            const prefix = name + "=";
+            document.cookie = prefix + token + "; Max-Age=" + age + "; Path=/; SameSite=Strict" + secure;
+            const stored = document.cookie.split("; ").find(value => value.startsWith(prefix));
+            if (token ? stored === prefix + token : stored === undefined) {
+                window.location.reload();
+            } else {
+                parentElement.querySelector("p").hidden = false;
+            }
+        }
+        """,
+    )
+    component(data={"name": COOKIE, "token": token, "age": SESSION_SECONDS if token else 0})
+
+
+def login(accounts):
+    with st.form("login"):
+        actor = st.selectbox("账号", list(ROLES), format_func=lambda name: f"{ROLES[name]} · {name}")
+        password = st.text_input("密码", type="password", autocomplete="current-password")
+        submitted = st.form_submit_button("登录", type="primary", width="stretch")
+    if submitted:
+        token = accounts.login(actor, password)
+        if token is None:
+            st.error("账号或密码错误")
+        else:
+            write_session_cookie(token)
+
+
+def send(data_dir, token, action, **fields):
+    try:
+        result = request(socket_path(data_dir), token, action, **fields)
+    except (OSError, ValueError):
+        result = {"ok": False, "message": "未收到采集进程响应，请核对行程和事件记录。"}
+    if result.get("message"):
+        st.session_state["command_message"] = result["ok"], result["message"]
+    else:
+        st.session_state.pop("command_message", None)
+    return result
+
+
+def new_trip(data_dir, token):
+    if st.button("模拟合盖", key="idle_close"):
+        if send(data_dir, token, "set_lid", trip_id=None, open=False)["ok"]:
+            st.session_state["command_message"] = True, "采集端已确认合盖。"
+    with st.form("start"):
+        receiver = st.selectbox("指定收货人", ["receiver_a"])
+        scenario = st.selectbox(
+            "输入方式", ["manual", "demo"], format_func=lambda mode: "手动仿真" if mode == "manual" else "固定行程回放（24 秒）"
+        )
+        with st.expander("本趟判定阈值"):
+            shock = st.number_input("冲击（g）", min_value=1.51, max_value=16.0, value=DEFAULTS.shock_g)
+            tilt = st.number_input("持续倾斜（°）", min_value=30.1, max_value=180.0, value=DEFAULTS.tilt_deg)
+            rise = st.number_input("相对温升（°C）", min_value=1.1, max_value=100.0, value=DEFAULTS.rise_c)
+        submitted = st.form_submit_button("开始运输", type="primary", width="stretch")
+    if submitted:
+        trip_id = st.session_state.setdefault("starting_trip", f"TR-{uuid4().hex}")
+        result = send(data_dir, token, "start", trip_id=trip_id, receiver_id=receiver,
+                      scenario=scenario, thresholds={"shock_g": shock, "tilt_deg": tilt, "rise_c": rise})
+        if result["ok"]:
+            del st.session_state["starting_trip"]
+            st.rerun()
+
+
+def live_controls(data_dir, token, actor, trip, sample):
+    trip_id = trip["id"]
+    if actor == "shipper":
+        if trip["name"] == "手动仿真":
+            st.subheader("模拟箱端")
+            lid, button = st.columns(2)
+            opened = sample is not None and sample["phase"] in ("OPEN_OK", "OPEN", "OPEN_UNKNOWN")
+            if lid.button("模拟合盖" if opened else "模拟开盖", width="stretch"):
+                send(data_dir, token, "set_lid", trip_id=trip_id, open=not opened)
+            if button.button("模拟按箱上按钮", width="stretch"):
+                send(data_dir, token, "press_button", trip_id=trip_id)
+        else:
+            st.caption("固定回放运行约 24 秒。输入走完后可结束运输。")
+        if st.button("结束运输", width="stretch"):
+            with st.spinner("正在提交末批采样并生成证据包…"):
+                result = send(data_dir, token, "end", trip_id=trip_id)
+            if result["ok"]:
+                st.session_state["selected_history"] = trip_id
+                st.session_state["command_message"] = True, "行程已完成，证据包可在运输记录下载。"
+                st.rerun()
+    elif st.button("允许本趟开盖一次", type="primary", width="stretch"):
+        send(data_dir, token, "grant", trip_id=trip_id)
+
+
+def show_active(data_dir, token, actor, trip):
+    path = trip_path(data_dir, trip["id"])
+    curves = st.session_state.get("show_curves", False)
+    with closing(open_readonly(path)) as db, db:
+        db.execute("BEGIN")
+        metadata = db.execute("SELECT * FROM trip").fetchone()
+        sample = db.execute("SELECT * FROM samples ORDER BY t_ms DESC LIMIT 1").fetchone()
+        temperature = db.execute("""
+            SELECT t_ms, temp_c FROM samples WHERE temp_c IS NOT NULL ORDER BY t_ms DESC LIMIT 1
+        """).fetchone()
+        events = db.execute("SELECT id, t_ms, kind, detail FROM events ORDER BY id DESC LIMIT 20").fetchall()
+        chart = db.execute("""
+            SELECT t_ms, total_g, tilt_deg, temp_c FROM samples
+            WHERE t_ms >= ? ORDER BY t_ms
+        """, (sample["t_ms"] - 30_000,)).fetchall() if curves and sample is not None else []
+
+    settings = settings_from_trip(metadata)
+    with st.container(border=True):
+        st.caption(f"运输中 · {trip['name']} · 收货人 {settings.receiver_id}")
+        st.header(PHASE_NAMES[sample["phase"]] if sample else "等待首批采样")
+        if sample:
+            latest = datetime.fromisoformat(metadata["last_commit_utc"])
+            stale = (datetime.now(timezone.utc) - latest).total_seconds() > 3
+            if stale:
+                st.warning("暂未收到新采样，以下为最后一次提交的数据。")
+            buzzer = "蜂鸣请求" if sample["buzzer"] else "静音"
+            st.text(f"模拟声光  {LED_NAMES[sample['led']]} · {buzzer}")
+            st.caption(f"行程 {sample['t_ms']/1000:.2f} s · 最近提交 {latest:%H:%M:%S} UTC")
+            if sample["phase"] == "AUTHORIZED":
+                remaining = max(0, metadata["grant_until_ms"] - sample["t_ms"])
+                st.info(f"许可剩余约 {remaining / 1000:.0f} 秒")
+            if sample["phase"] in ("OPEN_OK", "OPEN"):
+                kind = "OPEN_OK" if sample["phase"] == "OPEN_OK" else "OPEN_UNAUTH"
+                opening = next((event for event in events if event["kind"] == kind), None)
+                if opening is not None:
+                    st.caption(f"确认开盖于行程第 {opening['t_ms'] / 1000:.2f} 秒")
+        if metadata["sign_requested"]:
+            st.warning("收到现场签收请求")
+        posture = "已就绪" if metadata["reference_json"] not in (None, "null") else "建立中"
+        baseline = metadata["baseline_c"]
+        baseline_label = "建立中" if baseline is None else f"{baseline:.1f} °C"
+        st.caption(f"姿态参考 {posture} · 温度基线 {baseline_label}")
+        if temperature:
+            st.caption(f"箱温 {temperature['temp_c']:.1f} °C · 采于第 {temperature['t_ms']/1000:.2f} 秒")
+
+    live_controls(data_dir, token, actor, trip, sample)
+    if events:
+        st.markdown("**最近事件**")
+        st.dataframe([{"行程秒": round(row["t_ms"] / 1000, 2), "事件": row["kind"], "记录": row["detail"]}
+                      for row in events], hide_index=True, width="stretch", height=155)
+    if st.toggle("显示最近 30 秒曲线", key="show_curves"):
+        if chart:
+            for position, name in enumerate(("合加速度（g）", "倾角（°）", "箱温（°C）"), start=1):
+                points = [{"秒": row[0] / 1000, name: row[position]} for row in chart if row[position] is not None]
+                if points:
+                    st.line_chart(points, x="秒", y=name, height=160)
+        else:
+            st.caption("等待采样数据。")
+
+
+def show_history(data_dir, token, actor, trips):
+    finished = {trip["id"]: trip for trip in trips if trip.get("status") != "RUNNING"}
+    if not finished:
+        return
+    st.subheader("运输记录")
+
+    def label(trip_id):
+        trip = finished[trip_id]
+        started = trip.get("started_utc") or trip["replayed_utc"]
+        return f"{started[:16].replace('T', ' ')} UTC · {trip_id[:11]} · {STATUS_NAMES.get(trip.get('status'), '离线回放')}"
+
+    selected = st.selectbox("选择行程", list(finished), format_func=label, key="selected_history")
+    trip = finished[selected]
+    path = trip_path(data_dir, selected)
+    st.caption(f"{trip['name']} · {selected}")
+    if trip.get("error"):
+        st.error(trip["error"])
+        if trip.get("last_commit_utc"):
+            st.caption(f"最后成功提交于 {trip['last_commit_utc']}")
+    with closing(open_readonly(path)) as db:
+        events = db.execute("SELECT kind, COUNT(*) AS count FROM events GROUP BY kind ORDER BY kind").fetchall()
+    if events:
+        st.text(" · ".join(f"{row['kind']} × {row['count']}" for row in events))
+    archive = path.parent / "evidence.zip"
+    if trip.get("status") in ("COMPLETED", None) and archive.is_file():
+        st.download_button("下载证据包", data=archive.read_bytes, file_name=f"{selected}.zip", mime="application/zip")
+    elif trip.get("status") == "COMPLETED":
+        st.caption("证据包尚未就绪。")
+        if actor == "shipper" and st.button("重试归档"):
+            send(data_dir, token, "end", trip_id=selected)
+
+
+@st.fragment(run_every=1)
+def status_view(data_dir, accounts, token):
+    actor = accounts.identify(token)
+    if actor is None:
+        st.rerun()
+    try:
+        trips = list_trips(data_dir)
+        active = next((trip for trip in trips if trip.get("status") == "RUNNING"), None)
+        if active:
+            show_active(data_dir, token, actor, active)
+        elif actor == "shipper":
+            st.header("发运")
+            new_trip(data_dir, token)
+        else:
+            st.info("等待发运人开始运输。")
+        show_history(data_dir, token, actor, trips)
+    except (OSError, sqlite3.Error) as error:
+        st.error(f"无法读取运输记录：{error}")
+    if "command_message" in st.session_state:
+        succeeded, message = st.session_state["command_message"]
+        (st.success if succeeded else st.error)(message)
+
+
+def main():
+    st.set_page_config(page_title="运输黑匣子", layout="centered")
+    st.html("""
+        <style>
+        .stMain button { min-height: 44px; }
+        .stMain [data-testid="stText"] { overflow-wrap: anywhere; white-space: pre-wrap; }
+        [data-testid="stMainBlockContainer"] { padding-top: 4rem; }
+        </style>
+    """)
+    st.title("运输黑匣子")
+    data_dir = Path(os.environ.get("BLACKBOX_DATA_DIR", "data")).resolve()
+    try:
+        accounts = load_accounts(data_dir)
+    except (OSError, ValueError, KeyError, TypeError):
+        st.error("无法读取账号配置，请先在 VM 初始化演示账号。")
+        return
+    token = st.context.cookies.get(COOKIE)
+    actor = accounts.identify(token)
+    if actor is None:
+        login(accounts)
+        return
+
+    with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
+        st.caption(f"{ROLES[actor]} · {actor}")
+        if st.button("退出"):
+            write_session_cookie("")
+            return
+    status_view(data_dir, accounts, token)
+
+
+if __name__ == "__main__":
+    main()

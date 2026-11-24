@@ -104,7 +104,6 @@ class CollectorTest(unittest.TestCase):
         self.assertTrue(self.command("shipper", "set_lid", trip_id=None, open=True)["ok"])
         self.assertFalse(self.start(trip_id)["ok"])
         self.assertTrue(self.command("shipper", "set_lid", trip_id=None, open=False)["ok"])
-        sleep(0.18)
         self.assertTrue(self.start(trip_id)["ok"])
         self.assertTrue(self.start(trip_id)["ok"])
         self.state(trip_id, lambda _, row: row["phase"] == "ARMED")
@@ -118,7 +117,6 @@ class CollectorTest(unittest.TestCase):
 
         trip_id = f"TR-{uuid4().hex}"
         self.assertTrue(self.command("shipper", "set_lid", trip_id=None, open=False)["ok"])
-        sleep(0.18)
         self.assertTrue(self.start(trip_id)["ok"])
         self.state(trip_id, lambda _, row: row["phase"] == "ARMED")
         self.assertTrue(self.command("shipper", "press_button", trip_id=trip_id)["ok"])
