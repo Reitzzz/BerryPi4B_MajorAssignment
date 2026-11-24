@@ -24,6 +24,7 @@ from .storage import (
 LOG = logging.getLogger(__name__)
 PERIOD = 0.020
 PREFLIGHT_SETTINGS = Settings()
+STOPPED_MESSAGE = "采集进程已停止"
 
 
 class SimulatedOutput:
@@ -79,6 +80,7 @@ class Collector:
     def __init__(self, data_dir):
         self.data_dir = data_dir
         self.commands = Queue(maxsize=32)
+        self.command_guard = Lock()
         self.stop = Event()
         self.lid_open = False
         self.button_until = 0.0
@@ -89,10 +91,13 @@ class Collector:
 
     def submit(self, command):
         reply = Future()
-        try:
-            self.commands.put_nowait((command, reply))
-        except Full as error:
-            raise Rejected("命令队列已满，请稍后重试") from error
+        with self.command_guard:
+            if self.stop.is_set():
+                raise Rejected(STOPPED_MESSAGE)
+            try:
+                self.commands.put_nowait((command, reply))
+            except Full as error:
+                raise Rejected("命令队列已满，请稍后重试") from error
         return reply.result(timeout=REQUEST_TIMEOUT - 1)
 
     def start(self, command, reply, now):
@@ -252,9 +257,17 @@ class Collector:
                 self.tick(now)
                 self.stop.wait(max(0, PERIOD - (monotonic() - now)))
         finally:
+            with self.command_guard:
+                self.stop.set()
+                while True:
+                    try:
+                        _, reply = self.commands.get_nowait()
+                    except Empty:
+                        break
+                    reply.set_result({"ok": False, "message": STOPPED_MESSAGE})
             self.output.set("OFF")
             if self.pending_lid is not None:
-                self.pending_lid.set_result({"ok": False, "message": "采集进程已停止"})
+                self.pending_lid.set_result({"ok": False, "message": STOPPED_MESSAGE})
             if self.active is not None:
                 writer = self.active.writer
                 writer.finish(False, "采集进程停止")
