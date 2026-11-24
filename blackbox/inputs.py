@@ -51,6 +51,14 @@ class Scenario:
             yield Frame(t, accel, temp, lid, button, grants_by_t.get(t))
 
 
+DEMO_SCENARIO = Scenario(
+    24_000,
+    accel=((6000, 6080, SIDE_IMPACT), (8000, 12000, TILTED_60)),
+    lid=((14000, 20000, True),),
+    temp=((18000, 22000, 24.5),),
+)
+
+
 def read_frames(path):
     def number(value):
         if value == "":

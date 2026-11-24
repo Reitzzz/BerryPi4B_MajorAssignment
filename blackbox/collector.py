@@ -1,0 +1,293 @@
+import argparse
+from concurrent.futures import Future
+from contextlib import closing
+from dataclasses import dataclass, field
+import logging
+import os
+from pathlib import Path
+from queue import Empty, Full, Queue
+import sqlite3
+import stat
+from threading import Event, Lock, Thread, Timer
+from time import monotonic
+
+from .accounts import Accounts
+from .control import REQUEST_TIMEOUT, Command, Rejected, socket_path, unix_server
+from .engine import DebouncedSwitch, Frame, Settings, TripMonitor
+from .inputs import DEMO_SCENARIO, UPRIGHT, value_at
+from .storage import (
+    Record, TripWriter, archive_trip, open_readonly, own_data_dir,
+    read_trip, recover_interrupted, scenario_name, settings_from_trip, trip_path,
+)
+
+
+LOG = logging.getLogger(__name__)
+PERIOD = 0.020
+PREFLIGHT_SETTINGS = Settings()
+
+
+class SimulatedOutput:
+    def __init__(self):
+        self.lock = Lock()
+        self.timer = None
+        self.deadline = None
+        self.led = "OFF"
+
+    def set(self, led, deadline=None):
+        with self.lock:
+            if led != self.led:
+                self.led = led
+                LOG.info("模拟 RGB %s", led)
+            if deadline == self.deadline:
+                return
+            if self.timer is not None:
+                self.timer.cancel()
+                self.timer = None
+            was_buzzing = self.deadline is not None
+            delay = 0 if deadline is None else deadline - monotonic()
+            self.deadline = deadline if delay > 0 else None
+            if self.deadline is not None:
+                self.timer = Timer(delay, self.silence, (deadline,))
+                self.timer.daemon = True
+                self.timer.start()
+            if was_buzzing != (self.deadline is not None):
+                LOG.info("模拟蜂鸣器 %s", "鸣叫" if self.deadline is not None else "静音")
+
+    def silence(self, deadline):
+        with self.lock:
+            if self.deadline == deadline:
+                self.deadline = self.timer = None
+                LOG.info("模拟蜂鸣器 静音")
+
+
+@dataclass
+class ActiveTrip:
+    command: Command
+    monitor: TripMonitor
+    writer: TripWriter
+    started_at: float
+    start_replies: list[Future] = field(default_factory=list)
+    end_replies: list[Future] = field(default_factory=list)
+    last_temp_slot: int = -1
+
+    @property
+    def trip_id(self):
+        return self.command.trip_id
+
+
+class Collector:
+    def __init__(self, data_dir):
+        self.data_dir = data_dir
+        self.commands = Queue(maxsize=32)
+        self.stop = Event()
+        self.lid_open = False
+        self.button_until = 0.0
+        self.preflight = DebouncedSwitch()
+        self.active = None
+        self.output = SimulatedOutput()
+
+    def submit(self, command):
+        reply = Future()
+        try:
+            self.commands.put_nowait((command, reply))
+        except Full as error:
+            raise Rejected("命令队列已满，请稍后重试") from error
+        return reply.result(timeout=REQUEST_TIMEOUT - 1)
+
+    def start(self, command, reply, now):
+        if self.active is not None:
+            if self.active.trip_id == command.trip_id and (
+                command.settings == self.active.command.settings and command.scenario == self.active.command.scenario
+            ):
+                self.active.start_replies.append(reply)
+                return
+            raise Rejected("已有行程进行中")
+        path = trip_path(self.data_dir, command.trip_id)
+        if path.exists():
+            with closing(open_readonly(path)) as db:
+                trip = read_trip(db)
+                if trip["name"] != scenario_name(command.scenario) or command.settings != settings_from_trip(trip):
+                    raise Rejected("该行程编号已用于不同的发运配置")
+                reply.set_result({"ok": True, "status": trip["status"], "trip_id": command.trip_id})
+                return
+        if self.preflight.value is not False or self.preflight.candidate is not False:
+            raise Rejected("箱盖尚未确认闭合")
+        self.active = ActiveTrip(
+            command, TripMonitor(command.settings), TripWriter(path, command.trip_id, command.settings, command.scenario), now, [reply]
+        )
+
+    def end(self, command, reply):
+        if self.active is not None and self.active.trip_id == command.trip_id:
+            self.active.writer.finish(True)
+            self.active.end_replies.append(reply)
+            self.output.set("OFF")
+            return
+        path = trip_path(self.data_dir, command.trip_id)
+        if path.exists():
+            with closing(open_readonly(path)) as db:
+                trip = read_trip(db)
+            archive = path.parent / "evidence.zip"
+            if trip["status"] == "COMPLETED" and not archive.exists():
+                if self.active is not None:
+                    raise Rejected("请在当前行程结束后重试归档")
+                archive_trip(path)
+            reply.set_result({"ok": trip["status"] == "COMPLETED", "status": trip["status"],
+                              "archive_ready": archive.exists()})
+            return
+        raise Rejected("未找到该行程")
+
+    def handle_command(self, command, reply, now):
+        if command.action == "start":
+            self.start(command, reply, now)
+            return None
+        if command.action == "end":
+            self.end(command, reply)
+            return None
+        if self.active is None:
+            if command.action == "set_lid" and command.trip_id is None:
+                self.lid_open = command.lid_open
+                reply.set_result({"ok": True})
+                return None
+            raise Rejected("当前没有行程")
+        if command.trip_id != self.active.trip_id or self.active.writer.stopping.is_set():
+            raise Rejected("该行程已切换或正在结案")
+        if command.action == "grant":
+            return command.actor, reply
+        if self.active.command.scenario == "demo":
+            raise Rejected("固定行程回放期间由脚本提供箱盖和按键读数")
+        if command.action == "set_lid":
+            self.lid_open = command.lid_open
+        else:
+            self.button_until = now + 0.20
+        reply.set_result({"ok": True})
+        return None
+
+    def tick(self, now):
+        self.preflight.update(int(now * 1000), self.lid_open, PREFLIGHT_SETTINGS)
+        active = self.active
+        if active is not None and self.check_writer(active):
+            self.active = None
+        pending_grant = None
+        try:
+            command, reply = self.commands.get_nowait()
+        except Empty:
+            pass
+        else:
+            try:
+                pending_grant = self.handle_command(command, reply, now)
+            except (OSError, ValueError, sqlite3.Error) as error:
+                reply.set_result({"ok": False, "message": str(error)})
+        active = self.active
+        if active is not None and not active.writer.stopping.is_set():
+            self.sample(active, now, pending_grant)
+        elif pending_grant is not None:
+            pending_grant[1].set_result({"ok": False, "message": "行程记录已停止"})
+
+    def check_writer(self, active):
+        writer = active.writer
+        if writer.ready.done():
+            error = writer.ready.exception()
+            result = ({"ok": True, "status": "RUNNING", "trip_id": active.trip_id} if error is None else
+                      {"ok": False, "message": f"行程创建失败：{error}"})
+            for reply in active.start_replies:
+                reply.set_result(result)
+            active.start_replies.clear()
+        if not writer.finished.done():
+            return False
+        error = writer.finished.exception()
+        if error is None:
+            status = writer.finished.result()
+            result = {"ok": status == "COMPLETED", "status": status, "archive_ready": status == "COMPLETED"}
+        else:
+            LOG.error("行程 %s 已停止：%s", active.trip_id, error)
+            result = {"ok": False, "message": f"行程未能生成报告：{error}"}
+        for reply in active.end_replies:
+            reply.set_result(result)
+        self.output.set("OFF")
+        self.button_until = 0
+        return True
+
+    def sample(self, active, now, pending_grant):
+        t_ms = int((now - active.started_at) * 1000)
+        accel, temp, lid_open = UPRIGHT, 22.0, self.lid_open
+        button = now < self.button_until
+        if active.command.scenario == "demo":
+            accel = value_at(t_ms, DEMO_SCENARIO.accel, UPRIGHT)
+            temp = value_at(t_ms, DEMO_SCENARIO.temp, temp)
+            lid_open = value_at(t_ms, DEMO_SCENARIO.lid, False)
+        slot = t_ms // 1000
+        if slot == active.last_temp_slot:
+            temp = None
+        active.last_temp_slot = slot
+        actor, future = pending_grant if pending_grant else (None, None)
+        monitor = active.monitor
+        update = monitor.feed_update(Frame(t_ms, accel, temp, lid_open, button, actor))
+        reply = None
+        if future is not None:
+            grant = next(event for event in update.new_events if event["kind"] in ("GRANT", "GRANT_DENIED"))
+            reply = future, {"ok": grant["kind"] == "GRANT", "message": grant["detail"]}
+        record = Record(update, monitor.baseline, monitor.reference, monitor.sign_requested, monitor.grant_end)
+        try:
+            active.writer.record(record, reply)
+        except RuntimeError as error:
+            active.writer.finish(False, str(error))
+            if future is not None:
+                future.set_result({"ok": False, "message": str(error)})
+            self.output.set("OFF")
+            LOG.error("%s", error)
+            return
+        deadline_ms = update.buzzer_deadline_ms
+        self.output.set(update.sample[-2], active.started_at + deadline_ms / 1000 if deadline_ms is not None else None)
+
+    def run(self):
+        try:
+            while not self.stop.is_set():
+                now = monotonic()
+                self.tick(now)
+                self.stop.wait(max(0, PERIOD - (monotonic() - now)))
+        finally:
+            self.output.set("OFF")
+            if self.active is not None:
+                writer = self.active.writer
+                writer.finish(False, "采集进程停止")
+                writer.thread.join()
+                self.check_writer(self.active)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="运行运输黑匣子 VM 采集进程")
+    parser.add_argument("--data-dir", type=Path, default=Path("data"))
+    args = parser.parse_args()
+    data_dir = args.data_dir.resolve()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+    accounts = Accounts.load(data_dir)
+    if os.name != "posix":
+        parser.exit(1, "采集入口需要支持 Unix 域套接字的 Linux 环境。\n")
+    path = socket_path(data_dir)
+    with own_data_dir(data_dir):
+        recover_interrupted(data_dir)
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        if path.parent.stat().st_mode & 0o077:
+            parser.exit(1, "控制目录必须仅允许运行用户访问。\n")
+        if path.exists():
+            if not stat.S_ISSOCK(path.lstat().st_mode):
+                parser.exit(1, "控制地址已被其他文件占用。\n")
+            path.unlink()
+        collector = Collector(data_dir)
+        with unix_server(path, accounts, collector) as server:
+            path.chmod(0o600)
+            thread = Thread(target=server.serve_forever, name="control")
+            thread.start()
+            LOG.info("等待行程，控制通道 %s", path)
+            try:
+                collector.run()
+            except KeyboardInterrupt:
+                pass
+            finally:
+                server.shutdown()
+                thread.join()
+                path.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    main()

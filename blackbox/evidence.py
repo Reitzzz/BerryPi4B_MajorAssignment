@@ -61,7 +61,7 @@ def reading(value, unit):
     return "无有效读数" if value is None else f"{value:.2f} {unit}"
 
 
-def render_report(db, trip_id, input_name, input_type, trip_settings):
+def render_report(db, trip_id, input_name, input_type, trip_settings, *, include_actors=False):
     first, last, peak, max_tilt, tmin, tmax, sample_count = db.execute("""
         SELECT MIN(t_ms), MAX(t_ms), MAX(total_g), MAX(tilt_deg), MIN(temp_c), MAX(temp_c), COUNT(*)
         FROM samples
@@ -90,6 +90,19 @@ def render_report(db, trip_id, input_name, input_type, trip_settings):
         report_lines.append(f"| {eid} | {t/1000:.2f} | {kind} | {level} | {parents} | {crest} |")
     if not timeline:
         report_lines.append("| — | — | 本趟未触发事件 | — | — | — |")
+    if include_actors:
+        grants = db.execute("""
+            SELECT e.id, e.t_ms, e.kind, s.grant_actor
+            FROM events AS e JOIN samples AS s ON s.t_ms = e.t_ms
+            WHERE e.kind IN ('GRANT', 'GRANT_DENIED') ORDER BY e.id
+        """).fetchall()
+        if grants:
+            report_lines.extend([
+                "", "## 开盖授权记录", "", "| 事件编号 | 行程秒 | 结果 | grant_actor |",
+                "|---|---:|---|---|",
+            ])
+            for event_id, t_ms, kind, actor in grants:
+                report_lines.append(f"| {event_id} | {t_ms/1000:.2f} | {kind} | {actor} |")
     report_lines.extend(["", "![行程曲线](timeline.png)", ""])
     return "\n".join(report_lines)
 

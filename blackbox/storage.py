@@ -1,0 +1,249 @@
+from concurrent.futures import Future
+from contextlib import closing, contextmanager
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+import json
+import logging
+import os
+from pathlib import Path
+from queue import Empty, Full, Queue
+import re
+import sqlite3
+from tempfile import TemporaryDirectory
+from threading import Event, Lock, Thread
+from time import monotonic
+
+from .engine import FrameUpdate, Settings
+from .evidence import EVENT_INSERT, SAMPLE_INSERT, SCHEMA, make_archive, render_report, timeline_figure, write_csvs
+
+
+LOG = logging.getLogger(__name__)
+TRIP_ID = re.compile(r"TR-[0-9a-f]{32}")
+
+
+def scenario_name(scenario):
+    return "固定行程回放" if scenario == "demo" else "手动仿真"
+
+
+def settings_from_trip(trip):
+    return Settings(**json.loads(trip["settings_json"]))
+
+
+def utc_now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def open_readonly(path):
+    connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=3)
+    connection.row_factory = sqlite3.Row
+    return connection
+
+
+def trip_path(data_dir, trip_id):
+    return data_dir / "trips" / trip_id / "trip.sqlite"
+
+
+def read_trip(db):
+    return db.execute("SELECT * FROM trip").fetchone()
+
+
+def list_trips(data_dir):
+    trips = []
+    for path in (data_dir / "trips").glob("TR-*/trip.sqlite"):
+        if not TRIP_ID.fullmatch(path.parent.name):
+            continue
+        with closing(open_readonly(path)) as db:
+            if db.execute("PRAGMA user_version").fetchone()[0] in (0, 1):
+                row = read_trip(db)
+                if row is not None:
+                    trip = dict(row)
+                    failure = path.with_suffix(".error")
+                    if failure.is_file() and trip.get("status") == "RUNNING":
+                        trip.update(status="INTERRUPTED", error=failure.read_text(encoding="utf-8"))
+                    trips.append(trip)
+    return sorted(trips, key=lambda row: row.get("started_utc") or row["replayed_utc"], reverse=True)
+
+
+@contextmanager
+def own_data_dir(data_dir):
+    data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.name == "posix" and data_dir.stat().st_mode & 0o022:
+        raise ValueError("采集数据目录不得允许其他用户写入")
+    with closing(sqlite3.connect(data_dir / "collector.lock", timeout=0)) as lock:
+        try:
+            lock.execute("BEGIN EXCLUSIVE")
+        except sqlite3.OperationalError as error:
+            if str(error) == "database is locked":
+                raise RuntimeError("此数据目录已有采集进程") from error
+            raise
+        yield
+
+
+def recover_interrupted(data_dir):
+    for trip in list_trips(data_dir):
+        if trip.get("status") in ("RUNNING", "INTERRUPTED"):
+            with closing(sqlite3.connect(trip_path(data_dir, trip["id"]), timeout=3)) as db, db:
+                db.execute("UPDATE trip SET status='INTERRUPTED', error=? WHERE status='RUNNING'",
+                           (trip.get("error") or "采集进程在完成行程前停止",))
+
+
+def archive_trip(path):
+    with TemporaryDirectory(prefix=".evidence-", dir=path.parent) as tmp:
+        out = Path(tmp)
+        with closing(open_readonly(path)) as live, closing(sqlite3.connect(out / "trip.sqlite")) as snapshot:
+            if read_trip(live)["status"] != "COMPLETED":
+                raise ValueError("仅已完成的行程可归档")
+            live.backup(snapshot)
+            snapshot.execute("PRAGMA journal_mode=DELETE")
+            if snapshot.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+                raise ValueError("归档快照完整性检查失败")
+            if snapshot.execute("PRAGMA foreign_key_check").fetchone():
+                raise ValueError("归档快照外键检查失败")
+            snapshot.row_factory = sqlite3.Row
+            metadata = read_trip(snapshot)
+            trip_id, name, source, baseline = (metadata[key] for key in ("id", "name", "source", "baseline_c"))
+            settings = settings_from_trip(metadata)
+            report = render_report(snapshot, trip_id, name, source, settings, include_actors=True)
+            write_csvs(snapshot, out)
+            figure = timeline_figure(snapshot, trip_id[:11], source, settings, baseline)
+            figure.savefig(out / "timeline.png", dpi=150)
+        (out / "report.md").write_text(report, encoding="utf-8")
+        make_archive(out).replace(path.parent / "evidence.zip")
+
+
+@dataclass(frozen=True)
+class Record:
+    update: FrameUpdate
+    baseline: float | None
+    reference: tuple | None
+    sign_requested: bool
+    grant_until: int
+
+
+class TripWriter:
+    def __init__(self, path, trip_id, settings, scenario):
+        self.path = path
+        self.trip_id = trip_id
+        self.settings = settings
+        self.scenario = scenario
+        self.queue = Queue(maxsize=500)
+        self.ready = Future()
+        self.finished = Future()
+        self.stopping = Event()
+        self.guard = Lock()
+        self.complete = False
+        self.error = None
+        self.thread = Thread(target=self.run, name="trip-writer")
+        self.thread.start()
+
+    def record(self, record, reply=None):
+        with self.guard:
+            if self.stopping.is_set():
+                raise RuntimeError("写入已停止")
+            try:
+                self.queue.put_nowait((record, reply))
+            except Full as error:
+                raise RuntimeError("写入队列已满，记录中断") from error
+
+    def finish(self, complete, error=None):
+        with self.guard:
+            if not self.stopping.is_set():
+                self.complete = complete
+                self.error = error
+                self.stopping.set()
+
+    def create(self, db):
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA foreign_keys=ON")
+        db.executescript(SCHEMA)
+        with db:
+            for column in (
+                "status TEXT NOT NULL", "started_utc TEXT NOT NULL", "ended_utc TEXT",
+                "last_commit_utc TEXT", "last_t_ms INTEGER", "sign_requested INTEGER NOT NULL DEFAULT 0",
+                "grant_until_ms INTEGER", "error TEXT",
+            ):
+                db.execute(f"ALTER TABLE trip ADD COLUMN {column}")
+            db.execute("PRAGMA user_version=1")
+            db.execute(
+                "INSERT INTO trip (id, name, source, settings_json, status, started_utc) VALUES (?, ?, ?, ?, ?, ?)",
+                (self.trip_id, scenario_name(self.scenario), "simulator", json.dumps(asdict(self.settings)), "RUNNING", utc_now()),
+            )
+
+    def write_batch(self, db, batch):
+        with db:
+            db.executemany(SAMPLE_INSERT, (record.update.sample for record, _ in batch))
+            for record, _ in batch:
+                db.executemany(EVENT_INSERT, record.update.new_events)
+                db.executemany("UPDATE events SET peak_g=:peak_g, peak_ms=:peak_ms WHERE id=:id",
+                               record.update.updated_events)
+            last = batch[-1][0]
+            db.execute(
+                """UPDATE trip SET baseline_c=?, reference_json=?, last_commit_utc=?, last_t_ms=?,
+                   sign_requested=?, grant_until_ms=?""",
+                (last.baseline, json.dumps(last.reference), utc_now(), last.update.sample[0],
+                 last.sign_requested, last.grant_until),
+            )
+        for _, reply in batch:
+            if reply is not None:
+                future, result = reply
+                future.set_result(result)
+
+    def run(self):
+        batch = []
+        created = False
+        try:
+            self.path.parent.mkdir(parents=True)
+            staging = self.path.with_suffix(".starting")
+            with closing(sqlite3.connect(staging, timeout=3)) as db:
+                self.create(db)
+            staging.rename(self.path)
+            created = True
+            with closing(sqlite3.connect(self.path, timeout=3)) as db:
+                db.execute("PRAGMA foreign_keys=ON")
+                self.ready.set_result(None)
+                while not self.stopping.is_set() or not self.queue.empty():
+                    try:
+                        batch = [self.queue.get(timeout=0.10)]
+                    except Empty:
+                        continue
+                    deadline = monotonic() + 0.10
+                    while len(batch) < 32:
+                        try:
+                            batch.append(self.queue.get(timeout=max(0, deadline - monotonic())))
+                        except Empty:
+                            break
+                    self.write_batch(db, batch)
+                    batch = []
+                with db:
+                    status = "COMPLETED" if self.complete else "INTERRUPTED"
+                    db.execute("UPDATE trip SET status=?, ended_utc=?, error=?",
+                               (status, utc_now() if self.complete else None, self.error))
+        except (OSError, sqlite3.Error) as error:
+            self.finish(False, str(error))
+            while not self.queue.empty():
+                batch.append(self.queue.get_nowait())
+            for _, reply in batch:
+                if reply is not None:
+                    reply[0].set_result({"ok": False, "message": f"记录中断：{error}"})
+            if created:
+                try:
+                    with closing(sqlite3.connect(self.path, timeout=3)) as db, db:
+                        db.execute("UPDATE trip SET status='INTERRUPTED', ended_utc=NULL, error=?", (str(error),))
+                except sqlite3.Error:
+                    # 主库不可写时让历史页仍能显示中断。
+                    try:
+                        self.path.with_suffix(".error").write_text(str(error), encoding="utf-8")
+                    except OSError as report_error:
+                        LOG.error("无法保存行程中断标记：%s", report_error)
+            if not self.ready.done():
+                self.ready.set_exception(error)
+            self.finished.set_exception(error)
+            return
+
+        if self.complete:
+            try:
+                archive_trip(self.path)
+            except (OSError, sqlite3.Error, ValueError) as error:
+                self.finished.set_exception(error)
+                return
+        self.finished.set_result(status)

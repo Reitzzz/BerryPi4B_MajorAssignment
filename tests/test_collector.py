@@ -1,0 +1,135 @@
+from contextlib import closing
+import json
+from pathlib import Path
+import socket
+from tempfile import TemporaryDirectory
+from threading import Thread
+from time import monotonic, sleep
+import unittest
+from uuid import uuid4
+from zipfile import ZipFile
+
+from blackbox.accounts import Accounts, ROLES, create_accounts
+from blackbox.collector import Collector
+from blackbox.control import ControlHandler, request, unix_server
+from blackbox.engine import evaluate
+from blackbox.inputs import read_frames
+from blackbox.storage import open_readonly, read_trip, settings_from_trip, trip_path
+
+
+class CollectorTest(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory(prefix="bb-")
+        self.addCleanup(directory.cleanup)
+        self.data_dir = Path(directory.name)
+        self.passwords = {actor: uuid4().hex for actor in ROLES}
+        create_accounts(self.data_dir, self.passwords)
+        self.accounts = Accounts.load(self.data_dir)
+        self.tokens = {actor: self.accounts.login(actor, password) for actor, password in self.passwords.items()}
+        self.collector = Collector(self.data_dir)
+        thread = Thread(target=self.collector.run)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(self.collector.stop.set)
+        self.server_path = self.data_dir / "collector.sock"
+        if hasattr(socket, "AF_UNIX"):
+            server = unix_server(self.server_path, self.accounts, self.collector)
+            server_thread = Thread(target=server.serve_forever)
+            server_thread.start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server_thread.join)
+            self.addCleanup(server.shutdown)
+
+    def command(self, actor, action, **fields):
+        token = self.tokens.get(actor)
+        if hasattr(socket, "AF_UNIX"):
+            return request(self.server_path, token, action, **fields)
+        # Windows CPython 不支持生产套接字。用相同的流处理器解析和执行命令。
+        client, server = socket.socketpair()
+        thread = Thread(target=ControlHandler, args=(server, ("local-test", 0), self))
+        with client, server:
+            thread.start()
+            try:
+                client.settimeout(12)
+                client.sendall(json.dumps({"action": action, "token": token, **fields}).encode() + b"\n")
+                with client.makefile("rb") as stream:
+                    return json.loads(stream.readline())
+            finally:
+                thread.join()
+
+    def start(self, trip_id, actor="shipper"):
+        return self.command(actor, "start", trip_id=trip_id, scenario="manual",
+                            thresholds={}, receiver_id="receiver_a")
+
+    def state(self, trip_id, condition):
+        path = trip_path(self.data_dir, trip_id)
+        deadline = monotonic() + 5
+        while monotonic() < deadline:
+            with closing(open_readonly(path)) as db:
+                trip = read_trip(db)
+                latest = db.execute("SELECT * FROM samples ORDER BY t_ms DESC LIMIT 1").fetchone()
+                if latest is not None and condition(trip, latest):
+                    return latest
+            sleep(0.02)
+        self.fail("采集结果未达到期望状态")
+
+    def check_archive(self, trip_id, expected_events, expected_actors):
+        path = trip_path(self.data_dir, trip_id)
+        with closing(open_readonly(path)) as db:
+            actual_events = [row["kind"] for row in db.execute("SELECT kind FROM events ORDER BY id")]
+            self.assertEqual(actual_events, expected_events)
+            self.assertEqual(read_trip(db)["status"], "COMPLETED")
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 1)
+            settings = settings_from_trip(read_trip(db))
+        with ZipFile(path.parent / "evidence.zip") as archive:
+            self.assertIsNone(archive.testzip())
+            report = archive.read("report.md").decode("utf-8")
+            csv_file = self.data_dir / "replay.csv"
+            csv_file.write_bytes(archive.read("samples.csv"))
+            frames = list(read_frames(csv_file))
+        self.assertEqual([frame.grant_actor for frame in frames if frame.grant_actor], expected_actors)
+        for actor in expected_actors:
+            self.assertIn(f"| {actor} |", report)
+        for event in expected_events:
+            self.assertIn(f"| {event} |", report)
+        monitor, _ = evaluate(frames, settings)
+        self.assertEqual([event["kind"] for event in monitor.events], expected_events)
+
+    def test_button_and_phone_authorization_take_different_paths(self):
+        self.assertIsNone(self.accounts.login("receiver_a", "invalid"))
+        self.assertIsNone(self.accounts.identify("!" + self.tokens["receiver_a"][1:]))
+        trip_id = f"TR-{uuid4().hex}"
+        self.assertFalse(self.start(trip_id, "visitor")["ok"])
+        self.assertFalse(self.start(trip_id, "anonymous")["ok"])
+        self.assertTrue(self.command("shipper", "set_lid", trip_id=None, open=True)["ok"])
+        self.assertFalse(self.start(trip_id)["ok"])
+        self.assertTrue(self.command("shipper", "set_lid", trip_id=None, open=False)["ok"])
+        sleep(0.18)
+        self.assertTrue(self.start(trip_id)["ok"])
+        self.assertTrue(self.start(trip_id)["ok"])
+        self.state(trip_id, lambda _, row: row["phase"] == "ARMED")
+        self.assertTrue(self.command("shipper", "press_button", trip_id=trip_id)["ok"])
+        self.state(trip_id, lambda trip, _: trip["sign_requested"])
+        self.assertTrue(self.command("shipper", "set_lid", trip_id=trip_id, open=True)["ok"])
+        opened = self.state(trip_id, lambda _, row: row["phase"] == "OPEN")
+        self.assertEqual(opened["led"], "YELLOW")
+        self.assertTrue(self.command("shipper", "end", trip_id=trip_id)["archive_ready"])
+        self.check_archive(trip_id, ["SIGN_REQUEST", "OPEN_UNAUTH"], [])
+
+        trip_id = f"TR-{uuid4().hex}"
+        self.assertTrue(self.command("shipper", "set_lid", trip_id=None, open=False)["ok"])
+        sleep(0.18)
+        self.assertTrue(self.start(trip_id)["ok"])
+        self.state(trip_id, lambda _, row: row["phase"] == "ARMED")
+        self.assertTrue(self.command("shipper", "press_button", trip_id=trip_id)["ok"])
+        self.state(trip_id, lambda trip, _: trip["sign_requested"])
+        self.assertFalse(self.command("visitor", "grant", trip_id=trip_id)["ok"])
+        self.assertTrue(self.command("receiver_a", "grant", trip_id=trip_id)["ok"])
+        authorized = self.state(trip_id, lambda trip, row: not trip["sign_requested"] and row["phase"] == "AUTHORIZED")
+        self.assertEqual(authorized["led"], "BLUE")
+        self.assertFalse(self.command("receiver_a", "grant", trip_id=trip_id)["ok"])
+        self.assertTrue(self.command("shipper", "set_lid", trip_id=trip_id, open=True)["ok"])
+        self.state(trip_id, lambda _, row: row["phase"] == "OPEN_OK")
+        self.assertTrue(self.command("shipper", "end", trip_id=trip_id)["archive_ready"])
+        self.check_archive(trip_id, ["SIGN_REQUEST", "GRANT_DENIED", "GRANT", "GRANT_DENIED", "OPEN_OK"],
+                           ["visitor", "receiver_a", "receiver_a"])
