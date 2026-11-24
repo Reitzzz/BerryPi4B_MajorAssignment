@@ -50,18 +50,27 @@ def read_trip(db):
 def list_trips(data_dir):
     trips = []
     for path in (data_dir / "trips").glob("TR-*/trip.sqlite"):
-        if not TRIP_ID.fullmatch(path.parent.name):
+        trip_id = path.parent.name
+        if not TRIP_ID.fullmatch(trip_id):
             continue
-        with closing(open_readonly(path)) as db:
-            if db.execute("PRAGMA user_version").fetchone()[0] in (0, 1):
+        try:
+            with closing(open_readonly(path)) as db:
+                version = db.execute("PRAGMA user_version").fetchone()[0]
+                if version not in (0, 1):
+                    raise ValueError(f"不支持的行程数据库版本 {version}")
                 row = read_trip(db)
-                if row is not None:
-                    trip = dict(row)
-                    failure = path.with_suffix(".error")
-                    if failure.is_file() and trip.get("status") == "RUNNING":
-                        trip.update(status="INTERRUPTED", error=failure.read_text(encoding="utf-8"))
-                    trips.append(trip)
-    return sorted(trips, key=lambda row: row.get("started_utc") or row["replayed_utc"], reverse=True)
+                if row is None:
+                    raise ValueError("缺少行程元数据")
+                trip = dict(row)
+                if trip.get("id") != trip_id or not isinstance(trip.get("name"), str):
+                    raise ValueError("行程编号或名称无效")
+            failure = path.with_suffix(".error")
+            if failure.is_file() and trip.get("status") == "RUNNING":
+                trip.update(status="INTERRUPTED", error=failure.read_text(encoding="utf-8"))
+        except (OSError, ValueError, sqlite3.Error) as error:
+            trip = {"id": trip_id, "name": "行程数据库", "status": "UNREADABLE", "error": str(error)}
+        trips.append(trip)
+    return sorted(trips, key=lambda row: row.get("started_utc") or row.get("replayed_utc") or "", reverse=True)
 
 
 @contextmanager

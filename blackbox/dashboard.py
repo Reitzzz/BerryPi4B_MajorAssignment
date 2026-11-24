@@ -15,7 +15,12 @@ from blackbox.storage import list_trips, open_readonly, settings_from_trip, trip
 
 COOKIE = "berrypi_blackbox_session"
 DEFAULTS = Settings()
-STATUS_NAMES = {"RUNNING": "运输中", "COMPLETED": "已完成", "INTERRUPTED": "记录中断"}
+STATUS_NAMES = {
+    "RUNNING": "运输中",
+    "COMPLETED": "已完成",
+    "INTERRUPTED": "记录中断",
+    "UNREADABLE": "无法读取",
+}
 PHASE_NAMES = {
     "ARMED": "箱盖已合",
     "AUTHORIZED": "一次开盖许可有效",
@@ -194,19 +199,27 @@ def show_history(data_dir, token, actor, trips):
 
     def label(trip_id):
         trip = finished[trip_id]
-        started = trip.get("started_utc") or trip["replayed_utc"]
-        return f"{started[:16].replace('T', ' ')} UTC · {trip_id[:11]} · {STATUS_NAMES.get(trip.get('status'), '离线回放')}"
+        started = trip.get("started_utc") or trip.get("replayed_utc")
+        time_label = f"{started[:16].replace('T', ' ')} UTC" if started else "时间未知"
+        return f"{time_label} · {trip_id[:11]} · {STATUS_NAMES.get(trip.get('status'), '离线回放')}"
 
     selected = st.selectbox("选择行程", list(finished), format_func=label, key="selected_history")
     trip = finished[selected]
     path = trip_path(data_dir, selected)
     st.caption(f"{trip['name']} · {selected}")
+    if trip.get("status") == "UNREADABLE":
+        st.error(f"无法读取行程数据库：{trip['error']}")
+        return
     if trip.get("error"):
         st.error(trip["error"])
         if trip.get("last_commit_utc"):
             st.caption(f"最后成功提交于 {trip['last_commit_utc']}")
-    with closing(open_readonly(path)) as db:
-        events = db.execute("SELECT kind, COUNT(*) AS count FROM events GROUP BY kind ORDER BY kind").fetchall()
+    try:
+        with closing(open_readonly(path)) as db:
+            events = db.execute("SELECT kind, COUNT(*) AS count FROM events GROUP BY kind ORDER BY kind").fetchall()
+    except (OSError, sqlite3.Error) as error:
+        st.error(f"无法读取这趟行程的事件：{error}")
+        return
     if events:
         st.text(" · ".join(f"{row['kind']} × {row['count']}" for row in events))
     archive = path.parent / "evidence.zip"
