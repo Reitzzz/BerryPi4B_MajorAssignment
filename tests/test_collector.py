@@ -6,12 +6,13 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 from time import monotonic, sleep
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 from zipfile import ZipFile
 
 from blackbox.accounts import Accounts, ROLES, create_accounts
 from blackbox.collector import Collector
-from blackbox.control import ControlHandler, request, unix_server
+from blackbox.control import REQUEST_LIMIT, ControlHandler, request, unix_server
 from blackbox.engine import evaluate
 from blackbox.inputs import read_frames
 from blackbox.storage import open_readonly, read_trip, settings_from_trip, trip_path
@@ -44,14 +45,18 @@ class CollectorTest(unittest.TestCase):
         token = self.tokens.get(actor)
         if hasattr(socket, "AF_UNIX"):
             return request(self.server_path, token, action, **fields)
-        # Windows CPython 不支持生产套接字。用相同的流处理器解析和执行命令。
+        payload = json.dumps({"action": action, "token": token, **fields}).encode() + b"\n"
+        return self.raw_command(payload)
+
+    def raw_command(self, payload):
+        # 用相同的流处理器解析输入，包括无法由常规请求函数构造的报文。
         client, server = socket.socketpair()
         thread = Thread(target=ControlHandler, args=(server, ("local-test", 0), self))
         with client, server:
             thread.start()
             try:
                 client.settimeout(12)
-                client.sendall(json.dumps({"action": action, "token": token, **fields}).encode() + b"\n")
+                client.sendall(payload)
                 with client.makefile("rb") as stream:
                     return json.loads(stream.readline())
             finally:
@@ -135,3 +140,40 @@ class CollectorTest(unittest.TestCase):
         self.assertTrue(self.command("shipper", "end", trip_id=trip_id)["archive_ready"])
         self.check_archive(trip_id, ["SIGN_REQUEST", "GRANT_DENIED", "GRANT", "GRANT_DENIED", "OPEN_OK"],
                            ["visitor", "receiver_a", "receiver_a"])
+
+    def test_control_rejects_bad_messages_without_dispatch(self):
+        trip_id = f"TR-{uuid4().hex}"
+        with patch.object(self.collector, "submit", wraps=self.collector.submit) as dispatch:
+            for payload in (b"{invalid}\n", b" " * REQUEST_LIMIT + b"\n"):
+                with self.subTest(payload_size=len(payload)):
+                    self.assertFalse(self.raw_command(payload)["ok"])
+            for value in (1.5, 16.1, float("nan"), float("inf"), True):
+                with self.subTest(threshold=value):
+                    result = self.command("shipper", "start", trip_id=trip_id, scenario="manual",
+                                          receiver_id="receiver_a", thresholds={"shock_g": value})
+                    self.assertFalse(result["ok"])
+                    self.assertIn("阈值", result["message"])
+            result = self.command("shipper", "start", trip_id=trip_id, scenario="manual", thresholds={})
+            self.assertFalse(result["ok"])
+            self.assertIn("字段", result["message"])
+            dispatch.assert_not_called()
+
+    def test_control_timeout_identifies_an_uncertain_receipt(self):
+        with patch.object(self.collector, "submit", side_effect=TimeoutError):
+            result = self.command("shipper", "set_lid", trip_id=None, open=False)
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["outcome_unknown"])
+
+    def test_archive_retry_preserves_completed_trip(self):
+        trip_id = f"TR-{uuid4().hex}"
+        self.assertTrue(self.command("shipper", "set_lid", trip_id=None, open=False)["ok"])
+        self.assertTrue(self.start(trip_id)["ok"])
+        self.state(trip_id, lambda _, row: row["phase"] == "ARMED")
+        path = trip_path(self.data_dir, trip_id)
+        with patch("blackbox.storage.archive_trip", side_effect=OSError("注入归档失败")):
+            self.assertFalse(self.command("shipper", "end", trip_id=trip_id)["ok"])
+        with closing(open_readonly(path)) as db:
+            self.assertEqual(read_trip(db)["status"], "COMPLETED")
+        self.assertFalse((path.parent / "evidence.zip").exists())
+        self.assertTrue(self.command("shipper", "end", trip_id=trip_id)["archive_ready"])
+        self.check_archive(trip_id, [], [])

@@ -1,4 +1,6 @@
+from concurrent.futures import Future
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
@@ -6,10 +8,10 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from blackbox.engine import Settings
+from blackbox.engine import Frame, Settings, TripMonitor
 from blackbox.evidence import SCHEMA
 from blackbox.storage import (
-    TripWriter, list_trips, open_readonly, own_data_dir, read_trip, recover_interrupted, scenario_from_trip, trip_path,
+    Record, TripWriter, list_trips, open_readonly, own_data_dir, read_trip, recover_interrupted, scenario_from_trip, trip_path,
 )
 
 
@@ -135,3 +137,56 @@ class TripStorageTest(unittest.TestCase):
 
         with closing(open_readonly(path)) as db:
             self.assertEqual(scenario_from_trip(read_trip(db)), "manual")
+
+    def test_data_dir_allows_only_one_writer(self):
+        with own_data_dir(self.data_dir):
+            with self.assertRaisesRegex(RuntimeError, "已有采集进程"), own_data_dir(self.data_dir):
+                self.fail("另一个写端不应取得同一目录的锁")
+        with own_data_dir(self.data_dir):
+            pass
+
+    def test_failed_batch_preserves_committed_peak_and_reports_interruption(self):
+        for marker in (False, True):
+            with self.subTest(error_marker=marker), own_data_dir(self.data_dir):
+                trip_id, path = self.new_path()
+                writer = TripWriter(path, trip_id, Settings(), "manual")
+                monitor = TripMonitor(Settings())
+
+                def update_at(t_ms, peak):
+                    return monitor.feed_update(Frame(t_ms, (peak, 0, 0)))
+
+                def submit(update):
+                    reply = Future()
+                    writer.record(Record(update, None, None, False, -1), (reply, {"ok": True}))
+                    return reply.result(timeout=5)
+
+                try:
+                    writer.ready.result(timeout=5)
+                    self.assertTrue(submit(update_at(0, 2.0))["ok"])
+                    self.assertTrue(submit(update_at(20, 2.2))["ok"])
+                    if marker:
+                        with closing(sqlite3.connect(path)) as db, db:
+                            db.execute('''
+                                CREATE TRIGGER block_end BEFORE UPDATE OF status ON trip
+                                BEGIN SELECT RAISE(ABORT, '注入状态写入失败'); END
+                            ''')
+                    update = update_at(40, 2.4)
+                    invalid_peak = dict(update.updated_events[0], peak_ms=999)
+                    self.assertFalse(submit(replace(update, updated_events=(invalid_peak,)))["ok"])
+                    with self.assertRaises(sqlite3.IntegrityError):
+                        writer.finished.result(timeout=5)
+                finally:
+                    writer.finish(False)
+                    writer.thread.join(timeout=5)
+
+                with closing(open_readonly(path)) as db:
+                    self.assertEqual(read_trip(db)["last_t_ms"], 20)
+                    rows = db.execute("SELECT t_ms FROM samples ORDER BY t_ms").fetchall()
+                    self.assertEqual([row[0] for row in rows], [0, 20])
+                    self.assertEqual(tuple(db.execute("SELECT id, peak_g, peak_ms FROM events").fetchone()),
+                                     (1, 2.2, 20))
+                    self.assertFalse(db.execute("PRAGMA foreign_key_check").fetchall())
+                trip = next(trip for trip in list_trips(self.data_dir) if trip["id"] == trip_id)
+                self.assertEqual(trip["status"], "INTERRUPTED")
+                self.assertTrue(trip["error"])
+                self.assertEqual(path.with_suffix(".error").exists(), marker)
