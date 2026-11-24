@@ -1,0 +1,147 @@
+from collections import Counter
+from dataclasses import asdict
+from datetime import datetime, timezone
+import csv
+import json
+import sqlite3
+from uuid import uuid4
+import zipfile
+
+from .engine import RAW_FIELDS
+
+
+SCHEMA = """
+CREATE TABLE trip (id TEXT PRIMARY KEY, name TEXT, source TEXT, replayed_utc TEXT,
+                   settings_json TEXT, baseline_c REAL, reference_json TEXT);
+CREATE TABLE samples (
+    t_ms INTEGER PRIMARY KEY, ax_g REAL, ay_g REAL, az_g REAL, temp_c REAL,
+    lid_open INTEGER, button_pressed INTEGER, grant_actor TEXT,
+    total_g REAL, tilt_deg REAL, delta_c REAL,
+    phase TEXT, led TEXT, buzzer INTEGER);
+CREATE TABLE events (
+    id INTEGER PRIMARY KEY, t_ms INTEGER NOT NULL REFERENCES samples(t_ms),
+    kind TEXT NOT NULL, level TEXT NOT NULL, detail TEXT NOT NULL,
+    parent1 INTEGER REFERENCES events(id), parent2 INTEGER REFERENCES events(id),
+    peak_g REAL, peak_ms INTEGER REFERENCES samples(t_ms));
+"""
+
+SAMPLE_FIELDS = (*RAW_FIELDS, "total_g", "tilt_deg", "delta_c", "phase", "led", "buzzer")
+EVENT_FIELDS = ("id", "t_ms", "kind", "level", "detail", "parent1", "parent2", "peak_g", "peak_ms")
+SAMPLE_INSERT = f"INSERT INTO samples VALUES ({', '.join('?' for _ in SAMPLE_FIELDS)})"
+EVENT_INSERT = f"INSERT INTO events VALUES ({', '.join(f':{field}' for field in EVENT_FIELDS)})"
+
+
+def write_replay(db, name, source, monitor, samples):
+    trip_id = f"TR-{uuid4().hex}"
+    db.execute("PRAGMA foreign_keys = ON")
+    db.executescript(SCHEMA)
+    with db:
+        db.execute(
+            "INSERT INTO trip VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (trip_id, name, source, datetime.now(timezone.utc).isoformat(),
+             json.dumps(asdict(monitor.cfg)), monitor.baseline, json.dumps(monitor.reference)),
+        )
+        db.executemany(SAMPLE_INSERT, samples)
+        db.executemany(EVENT_INSERT, monitor.events)
+    return trip_id
+
+
+def write_csvs(db, out):
+    for table, fields, filename, order in (
+        ("samples", RAW_FIELDS, "samples.csv", "t_ms"),
+        ("events", EVENT_FIELDS, "events.csv", "id"),
+    ):
+        with (out / filename).open("w", encoding="utf-8-sig", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(fields)
+            writer.writerows(db.execute(f"SELECT {', '.join(fields)} FROM {table} ORDER BY {order}"))
+
+
+def reading(value, unit):
+    return "无有效读数" if value is None else f"{value:.2f} {unit}"
+
+
+def render_report(db, trip_id, input_name, input_type, trip_settings):
+    first, last, peak, max_tilt, tmin, tmax, sample_count = db.execute("""
+        SELECT MIN(t_ms), MAX(t_ms), MAX(total_g), MAX(tilt_deg), MIN(temp_c), MAX(temp_c), COUNT(*)
+        FROM samples
+    """).fetchone()
+    counts = Counter(dict(db.execute("SELECT kind, COUNT(*) FROM events GROUP BY kind")))
+    timeline = db.execute("SELECT id, t_ms, kind, level, parent1, parent2, peak_g, peak_ms FROM events ORDER BY id").fetchall()
+    duration_s = (last - first) / 1000 if sample_count else 0
+    report_lines = [
+        "# 运输记录报告", "", f"运输任务 {trip_id}  ", f"输入 {input_type} / {input_name}  ",
+        f"指定收货人 {trip_settings.receiver_id}  ",
+        f"记录时长 {duration_s:.2f} s，采样帧 {sample_count}。", "",
+        "| 指标 | 本趟结果 |", "|---|---|",
+        f"| 已采合加速度峰值 | {reading(peak, 'g')} |",
+        f"| 最大有效倾角 | {reading(max_tilt, '°')} |",
+        f"| 最低 / 最高温度 | {reading(tmin, '°C')} / {reading(tmax, '°C')} |",
+        f"| 冲击 / 持续倾斜 / 疑似失重次数 | {counts['SHOCK']} / {counts['TILT']} / {counts['LOW_G']} |",
+        f"| 现场签收请求 / 账号授权发放 / 授权拒绝 | {counts['SIGN_REQUEST']} / {counts['GRANT']} / {counts['GRANT_DENIED']} |",
+        f"| 开始或恢复观测时已开盖（未观察到开盖沿） | {counts['OPEN_OBSERVED']} |",
+        f"| 由收货人账号授权的开盖 / 无许可开盖次数 | {counts['OPEN_OK']} / {counts['OPEN_UNAUTH']} |",
+        f"| 温升 / 组合告警次数 | {counts['TEMP_RISE']} / {counts['SHOCK_TILT'] + counts['OPEN_TEMP']} |",
+        "", "## 事件时间线", "", "| 编号 | 行程秒 | 事件 | 级别 | 父事件 | 已采冲击峰值 |", "|---|---:|---|---|---|---|",
+    ]
+    for eid, t, kind, level, p1, p2, event_peak, peak_t in timeline:
+        parents = f"#{p1}、#{p2}" if p1 is not None else "—"
+        crest = f"{event_peak:.2f} g @ {peak_t/1000:.2f} s" if event_peak is not None else "—"
+        report_lines.append(f"| {eid} | {t/1000:.2f} | {kind} | {level} | {parents} | {crest} |")
+    if not timeline:
+        report_lines.append("| — | — | 本趟未触发事件 | — | — | — |")
+    report_lines.extend(["", "![行程曲线](timeline.png)", ""])
+    return "\n".join(report_lines)
+
+
+def timeline_figure(db, chart_label, input_type, settings, baseline):
+    from matplotlib.figure import Figure
+
+    chart_rows = db.execute("""
+        SELECT t_ms, total_g, tilt_deg, temp_c, lid_open, button_pressed, ax_g, ay_g, az_g
+        FROM samples ORDER BY t_ms
+    """).fetchall()
+    high_events = db.execute("SELECT t_ms, kind FROM events WHERE level = 'HIGH' ORDER BY id").fetchall()
+
+    times = [r[0] / 1000 for r in chart_rows]
+    fig = Figure(figsize=(10, 7), layout="constrained")
+    axes = fig.subplots(4, 1, sharex=True)
+    fig.suptitle(f"Transport record  /  {chart_label}  /  {input_type}", x=0.08, ha="left")
+    for col, name, color in [(6, "X", "#ad7747"), (7, "Y", "#869143"), (8, "Z", "#7593af")]:
+        axes[0].plot(times, [r[col] for r in chart_rows], color=color, linewidth=1, label=name)
+    axes[0].plot(times, [r[1] for r in chart_rows], color="#18556d", linewidth=1.5, label="Total")
+    axes[0].legend(loc="upper left", ncol=4, fontsize=8, frameon=False)
+    axes[0].axhline(settings.shock_g, color="#b04d22", linestyle="--", linewidth=0.9)
+    axes[0].set_ylabel("Accel (g)")
+    axes[1].plot(times, [r[2] for r in chart_rows], color="#41682a")
+    axes[1].axhline(settings.tilt_deg, color="#b04d22", linestyle="--", linewidth=0.9)
+    axes[1].set_ylabel("Tilt (deg)")
+    temperature_points = [(r[0] / 1000, r[3]) for r in chart_rows if r[3] is not None]
+    if temperature_points:
+        tx, ty = zip(*temperature_points)
+        axes[2].scatter(tx, ty, s=16, color="#a75527")
+    if baseline is not None:
+        axes[2].axhline(baseline + settings.rise_c, color="#b04d22", linestyle="--", linewidth=0.9)
+    axes[2].set_ylabel("Temp (°C)")
+    axes[3].step(times, [r[4] for r in chart_rows], where="post", color="#18556d")
+    axes[3].step(times, [2 + r[5] if r[5] is not None else None for r in chart_rows],
+                 where="post", color="#745185")
+    axes[3].set_yticks([0, 1, 2, 3], ["Closed", "Open", "Released", "Pressed"])
+    axes[3].set_ylim(-0.3, 3.3)
+    axes[3].set_xlabel("Trip time (s)")
+    for ax in axes:
+        ax.grid(axis="y", alpha=0.18)
+        for t, _ in high_events:
+            ax.axvline(t / 1000, color="#75407c", linestyle=":", linewidth=1)
+    for t, kind in high_events:
+        axes[0].annotate(kind, xy=(t / 1000, 0.96), xycoords=("data", "axes fraction"),
+                         xytext=(4, 0), textcoords="offset points", fontsize=8, va="top")
+    return fig
+
+
+def make_archive(out):
+    archive = out / "evidence.zip"
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
+        for filename in ("trip.sqlite", "samples.csv", "events.csv", "timeline.png", "report.md"):
+            bundle.write(out / filename, arcname=filename)
+    return archive
