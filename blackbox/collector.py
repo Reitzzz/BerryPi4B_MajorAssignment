@@ -281,9 +281,14 @@ def main():
     args = parser.parse_args()
     data_dir = args.data_dir.resolve()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
-    accounts = Accounts.load(data_dir)
     if os.name != "posix":
         parser.exit(1, "采集入口需要支持 Unix 域套接字的 Linux 环境。\n")
+    try:
+        accounts = Accounts.load(data_dir)
+    except FileNotFoundError:
+        parser.exit(1, "尚未初始化演示账号，请先用 python -m blackbox.accounts 为该数据目录初始化。\n")
+    except (OSError, ValueError) as error:
+        parser.exit(1, f"无法读取采集账号配置：{error}\n")
     path = socket_path(data_dir)
     with own_data_dir(data_dir):
         recover_interrupted(data_dir)

@@ -45,12 +45,15 @@ class Accounts:
         path = data_dir / "accounts.json"
         if os.name == "posix" and path.stat().st_mode & 0o077:
             raise ValueError("accounts.json 必须仅允许运行用户读写")
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        key = bytes.fromhex(raw["key"])
-        users = {
-            actor: (bytes.fromhex(user["salt"]), bytes.fromhex(user["hash"]))
-            for actor, user in raw["users"].items()
-        }
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            key = bytes.fromhex(raw["key"])
+            users = {
+                actor: (bytes.fromhex(user["salt"]), bytes.fromhex(user["hash"]))
+                for actor, user in raw["users"].items()
+            }
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            raise ValueError("账号配置格式无效") from error
         if len(key) != 32 or users.keys() != ROLES.keys() or any(
             len(salt) != 16 or len(digest) != 64 for salt, digest in users.values()
         ):
