@@ -85,3 +85,53 @@ class TripStorageTest(unittest.TestCase):
                        (trip_id, "固定行程回放", "simulator"))
         with closing(open_readonly(path)) as db, patch("blackbox.storage.scenario_name", return_value="新名称"):
             self.assertEqual(scenario_from_trip(read_trip(db)), "demo")
+
+    def test_failed_create_and_leftover_staging_allow_same_trip_retry(self):
+        trip_id, path = self.new_path()
+        def fail_after_schema(writer, db):
+            db.executescript(SCHEMA)
+            raise sqlite3.OperationalError("注入建库失败")
+
+        with own_data_dir(self.data_dir):
+            with patch.object(TripWriter, "create", autospec=True, side_effect=fail_after_schema):
+                failed = TripWriter(path, trip_id, Settings(), "manual")
+                with self.assertRaisesRegex(sqlite3.OperationalError, "注入建库失败"):
+                    failed.finished.result(timeout=5)
+                failed.thread.join(timeout=5)
+            self.assertFalse(path.exists())
+            self.assertEqual(list(path.parent.glob('*.starting*')), [])
+
+            staging = path.with_suffix(".starting")
+            with closing(sqlite3.connect(staging)) as db, db:
+                db.executescript(SCHEMA)
+            for suffix in ("-wal", "-shm", "-journal"):
+                staging.with_name(staging.name + suffix).write_bytes(b"incomplete SQLite sidecar")
+
+            retried = TripWriter(path, trip_id, Settings(), "manual")
+            try:
+                retried.ready.result(timeout=5)
+            finally:
+                retried.finish(False)
+                retried.thread.join(timeout=5)
+
+        with closing(open_readonly(path)) as db:
+            self.assertEqual(read_trip(db)["id"], trip_id)
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+        self.assertEqual(list(path.parent.glob("*.starting*")), [])
+
+    def test_retry_cannot_replace_a_published_database(self):
+        trip_id, path = self.new_path()
+        with own_data_dir(self.data_dir):
+            writer = TripWriter(path, trip_id, Settings(), "manual")
+            try:
+                writer.ready.result(timeout=5)
+            finally:
+                writer.finish(False)
+                writer.thread.join(timeout=5)
+            duplicate = TripWriter(path, trip_id, Settings(), "demo")
+            with self.assertRaises(FileExistsError):
+                duplicate.finished.result(timeout=5)
+            duplicate.thread.join(timeout=5)
+
+        with closing(open_readonly(path)) as db:
+            self.assertEqual(scenario_from_trip(read_trip(db)), "manual")

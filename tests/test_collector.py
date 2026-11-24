@@ -106,6 +106,9 @@ class CollectorTest(unittest.TestCase):
         self.assertTrue(self.command("shipper", "set_lid", trip_id=None, open=False)["ok"])
         self.assertTrue(self.start(trip_id)["ok"])
         self.assertTrue(self.start(trip_id)["ok"])
+        conflicting = self.command("shipper", "start", trip_id=trip_id, scenario="demo",
+                                   thresholds={}, receiver_id="receiver_a")
+        self.assertFalse(conflicting["ok"])
         self.state(trip_id, lambda _, row: row["phase"] == "ARMED")
         self.assertTrue(self.command("shipper", "press_button", trip_id=trip_id)["ok"])
         self.state(trip_id, lambda trip, _: trip["sign_requested"])
@@ -114,6 +117,7 @@ class CollectorTest(unittest.TestCase):
         self.assertEqual(opened["led"], "YELLOW")
         self.assertTrue(self.command("shipper", "end", trip_id=trip_id)["archive_ready"])
         self.check_archive(trip_id, ["SIGN_REQUEST", "OPEN_UNAUTH"], [])
+        self.assertEqual(self.start(trip_id), {"ok": True, "status": "COMPLETED", "trip_id": trip_id})
 
         trip_id = f"TR-{uuid4().hex}"
         self.assertTrue(self.command("shipper", "set_lid", trip_id=None, open=False)["ok"])

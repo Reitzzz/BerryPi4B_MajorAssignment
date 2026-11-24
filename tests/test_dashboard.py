@@ -43,3 +43,45 @@ status_view(Path({str(data_dir)!r}), SimpleNamespace(identify=lambda _: "shipper
                 finally:
                     writer.finish(False)
                     writer.thread.join(timeout=5)
+
+
+class DashboardStartTest(unittest.TestCase):
+    def setUp(self):
+        endpoint = patch("blackbox.dashboard.request")
+        self.request = endpoint.start()
+        self.addCleanup(endpoint.stop)
+        self.app = AppTest.from_string("""
+from pathlib import Path
+from blackbox.dashboard import new_trip
+
+new_trip(Path("."), "unit-test-session")
+""").run()
+        self.assertFalse(self.app.exception)
+
+    def start(self):
+        self.app.button[1].click().run()
+        self.assertFalse(self.app.exception)
+        return self.request.call_args.kwargs["trip_id"]
+
+    def test_start_reuses_id_only_for_an_uncertain_matching_request(self):
+        self.request.side_effect = [
+            TimeoutError(),
+            {"ok": False, "outcome_unknown": True, "message": "未确认"},
+            {"ok": False, "message": "明确拒绝"},
+            TimeoutError(),
+        ]
+        first = self.start()
+        self.assertEqual(self.start(), first)
+
+        self.app.selectbox[1].select("demo")
+        changed = self.start()
+        self.assertNotEqual(changed, first)
+        self.assertNotEqual(self.start(), changed)
+
+    def test_terminal_receipt_exposes_the_old_trip_and_releases_its_id(self):
+        self.request.side_effect = [TimeoutError(), {"ok": True, "status": "INTERRUPTED"}, TimeoutError()]
+        original = self.start()
+        self.assertEqual(self.start(), original)
+        self.assertEqual(self.app.session_state["selected_history"], original)
+        self.assertIn("记录中断", self.app.session_state["command_message"][1])
+        self.assertNotEqual(self.start(), original)

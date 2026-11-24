@@ -207,15 +207,33 @@ class TripWriter:
                 future, result = reply
                 future.set_result(result)
 
+    def publish(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if self.path.exists():
+            raise FileExistsError(f"行程库已存在：{self.path}")
+        staging = self.path.with_suffix(".starting")
+        try:
+            self.remove_staging(staging)
+            with closing(sqlite3.connect(staging, timeout=3)) as db:
+                self.create(db)
+            staging.rename(self.path)
+        except (OSError, sqlite3.Error):
+            try:
+                self.remove_staging(staging)
+            except OSError as error:
+                LOG.error("无法清理未发布的行程库：%s", error)
+            raise
+
+    @staticmethod
+    def remove_staging(staging):
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            staging.with_name(staging.name + suffix).unlink(missing_ok=True)
+
     def run(self):
         batch = []
         created = False
         try:
-            self.path.parent.mkdir(parents=True)
-            staging = self.path.with_suffix(".starting")
-            with closing(sqlite3.connect(staging, timeout=3)) as db:
-                self.create(db)
-            staging.rename(self.path)
+            self.publish()
             created = True
             with closing(sqlite3.connect(self.path, timeout=3)) as db:
                 db.execute("PRAGMA foreign_keys=ON")

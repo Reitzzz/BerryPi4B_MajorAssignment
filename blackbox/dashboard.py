@@ -76,7 +76,7 @@ def send(data_dir, token, action, **fields):
     try:
         result = request(socket_path(data_dir), token, action, **fields)
     except (OSError, ValueError):
-        result = {"ok": False, "message": "未收到采集进程响应，请核对行程和事件记录。"}
+        result = {"ok": False, "outcome_unknown": True, "message": "未收到采集进程响应，请核对行程和事件记录。"}
     if result.get("message"):
         st.session_state["command_message"] = result["ok"], result["message"]
     else:
@@ -99,11 +99,20 @@ def new_trip(data_dir, token):
             rise = st.number_input("相对温升（°C）", min_value=1.1, max_value=100.0, value=DEFAULTS.rise_c)
         submitted = st.form_submit_button("开始运输", type="primary", width="stretch")
     if submitted:
-        trip_id = st.session_state.setdefault("starting_trip", f"TR-{uuid4().hex}")
+        intent = (receiver, scenario, shock, tilt, rise)
+        pending = st.session_state.get("starting_trip")
+        trip_id = pending[1] if pending is not None and pending[0] == intent else f"TR-{uuid4().hex}"
         result = send(data_dir, token, "start", trip_id=trip_id, receiver_id=receiver,
                       scenario=scenario, thresholds={"shock_g": shock, "tilt_deg": tilt, "rise_c": rise})
+        if result.get("outcome_unknown"):
+            st.session_state["starting_trip"] = intent, trip_id
+        else:
+            st.session_state.pop("starting_trip", None)
         if result["ok"]:
-            del st.session_state["starting_trip"]
+            status = result["status"]
+            if status in ("COMPLETED", "INTERRUPTED"):
+                st.session_state["selected_history"] = trip_id
+                st.session_state["command_message"] = True, f"上次发运的行程{STATUS_NAMES[status]}。"
             st.rerun()
 
 
@@ -239,6 +248,12 @@ def status_view(data_dir, accounts, token):
         st.rerun()
     try:
         trips = list_trips(data_dir)
+        pending = st.session_state.get("starting_trip")
+        if pending is not None and any(
+            trip["id"] == pending[1] and trip.get("status") in ("RUNNING", "COMPLETED", "INTERRUPTED")
+            for trip in trips
+        ):
+            del st.session_state["starting_trip"]
         active = next((trip for trip in trips if trip.get("status") == "RUNNING"), None)
         if active:
             show_active(data_dir, token, actor, active)
