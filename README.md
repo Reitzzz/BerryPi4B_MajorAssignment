@@ -2,6 +2,18 @@
 
 树莓派 4B 物联网课程项目，用于记录运输中的冲击、持续倾斜、温升、现场签收请求与收货人手机端开盖授权。Linux VM 可运行常驻采集和手机看板，使用模拟输入演示一趟运输并导出证据。
 
+## 本机验证依赖
+
+本机下载的直接依赖为 Streamlit（运行看板测试）和 Matplotlib（验证证据包曲线导出）。安装时会一并下载它们所需的间接依赖。
+
+在 Windows 的 PowerShell 中，从仓库根目录运行。已有项目 `.venv` 时，可跳过第一条命令。
+
+```powershell
+python -X utf8 -m venv .venv
+.\.venv\Scripts\python.exe -X utf8 -m pip install -r requirements-verify.txt
+.\.venv\Scripts\python.exe -X utf8 -m unittest discover -s tests -v
+```
+
 ## 在 Linux VM 运行手机看板
 
 在仓库根目录使用 Python 3.10 或以上版本。采集端与看板应在同一台 VM 上以同一用户运行。
