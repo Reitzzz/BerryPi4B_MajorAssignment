@@ -170,10 +170,15 @@ class CollectorTest(unittest.TestCase):
         self.assertTrue(self.start(trip_id)["ok"])
         self.state(trip_id, lambda _, row: row["phase"] == "ARMED")
         path = trip_path(self.data_dir, trip_id)
-        with patch("blackbox.storage.archive_trip", side_effect=OSError("注入归档失败")):
-            self.assertFalse(self.command("shipper", "end", trip_id=trip_id)["ok"])
+        archive = path.parent / "evidence.zip"
+        archive.mkdir()
+        self.assertFalse(self.command("shipper", "end", trip_id=trip_id)["ok"])
         with closing(open_readonly(path)) as db:
             self.assertEqual(read_trip(db)["status"], "COMPLETED")
-        self.assertFalse((path.parent / "evidence.zip").exists())
+        occupied = self.command("shipper", "end", trip_id=trip_id)
+        self.assertFalse(occupied["ok"])
+        self.assertFalse(occupied.get("archive_ready", False))
+        self.assertTrue(archive.is_dir())
+        archive.rmdir()
         self.assertTrue(self.command("shipper", "end", trip_id=trip_id)["archive_ready"])
         self.check_archive(trip_id, [], [])

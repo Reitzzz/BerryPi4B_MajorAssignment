@@ -133,12 +133,13 @@ class Collector:
             with closing(open_readonly(path)) as db:
                 trip = read_trip(db)
             archive = path.parent / "evidence.zip"
-            if trip["status"] == "COMPLETED" and not archive.exists():
+            completed = trip["status"] == "COMPLETED"
+            if completed and not archive.is_file():
                 if self.active is not None:
                     raise Rejected("请在当前行程结束后重试归档")
                 archive_trip(path)
-            reply.set_result({"ok": trip["status"] == "COMPLETED", "status": trip["status"],
-                              "archive_ready": archive.exists()})
+            reply.set_result({"ok": completed, "status": trip["status"],
+                              "archive_ready": completed and archive.is_file()})
             return
         raise Rejected("未找到该行程")
 
