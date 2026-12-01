@@ -1,0 +1,182 @@
+from concurrent.futures import Future
+from contextlib import closing
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+from uuid import uuid4
+from zipfile import ZipFile
+
+from blackbox.collector import Collector
+from blackbox.control import Command, Rejected, decode_request
+from blackbox.engine import Settings, evaluate
+from blackbox.hardware import TemperatureWorker
+from blackbox.inputs import read_frames
+from blackbox.storage import open_readonly, read_trip, trip_path
+
+
+class HardwareCollectorTest(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory(prefix="bb-hardware-")
+        self.addCleanup(directory.cleanup)
+        self.data_dir = Path(directory.name)
+        self.worker = TemperatureWorker(lambda: 22)
+        self.lid, self.button = False, False
+        inputs = SimpleNamespace(read=lambda: ((0, 0, 1), self.lid, self.button, {}), temperature=self.worker)
+        self.output = Mock()
+        hardware = SimpleNamespace(input=inputs, output=self.output, metadata={"accel_range_g": 8})
+        self.collector = Collector(self.data_dir, hardware)
+        self.addCleanup(self.shutdown)
+        self.now = 100.0
+        for _ in range(10):
+            self.tick()
+
+    def shutdown(self):
+        self.output.set.side_effect = None
+        self.collector.stop.set()
+        self.collector.run()
+
+    def tick(self):
+        self.now = round(self.now + 0.02, 6)
+        self.collector.tick(self.now)
+
+    def command(self, action, actor="shipper", **kwargs):
+        reply = Future()
+        trip_id = self.collector.active.trip_id if self.collector.active is not None else None
+        command = Command(action, actor, kwargs.pop("trip_id", trip_id), **kwargs)
+        self.collector.commands.put_nowait((command, reply))
+        self.tick()
+        return reply
+
+    def start(self):
+        trip_id = f"TR-{uuid4().hex}"
+        reply = self.command("start", trip_id=trip_id, settings=Settings(), scenario="hardware")
+        self.collector.active.writer.ready.result(timeout=5)
+        for _ in range(8):
+            self.tick()
+        self.assertTrue(reply.result(timeout=1)["ok"])
+        return trip_id
+
+    def test_modes_and_readonly_status_are_checked_by_backend(self):
+        self.assertEqual(self.command("status", "visitor").result()["mode"], "hardware")
+        for action in ("press_button", "set_lid"):
+            self.assertFalse(self.command(action, lid_open=True).result()["ok"])
+        for scenario in ("manual", "demo"):
+            response = self.command("start", trip_id=f"TR-{uuid4().hex}", settings=Settings(), scenario=scenario)
+            self.assertFalse(response.result()["ok"])
+        simulator = Collector(self.data_dir)
+        with self.assertRaisesRegex(Rejected, "模式不符"):
+            simulator.start(Command("start", "shipper", f"TR-{uuid4().hex}", Settings(), "hardware"), Future(), 0)
+        accounts = SimpleNamespace(identify=lambda token: token if token == "visitor" else None)
+        self.assertEqual(decode_request({"action": "status", "token": "visitor"}, accounts).actor, "visitor")
+        with self.assertRaisesRegex(Rejected, "登录"):
+            decode_request({"action": "status", "token": "unknown"}, accounts)
+
+    def test_missing_lid_cannot_start(self):
+        self.lid = None
+        for _ in range(55):
+            self.tick()
+        reply = self.command("start", trip_id=f"TR-{uuid4().hex}", settings=Settings(), scenario="hardware")
+        self.assertFalse(reply.result()["ok"])
+        self.assertIsNone(self.collector.active)
+
+    def test_hardware_trip_archive_and_csv_replay_keep_authorization_and_diagnostics(self):
+        trip_id = self.start()
+        self.worker.publish(21, self.now)
+        self.worker.publish(22, self.now)
+        self.tick()
+        # 箱上按钮只记录请求；访客拒绝，指定收货人授权，真实开盖消耗许可。
+        self.button = True
+        for _ in range(8):
+            self.tick()
+        denied = self.command("grant", "visitor")
+        self.assertFalse(denied.result(timeout=3)["ok"])
+        granted = self.command("grant", "receiver_a")
+        self.assertTrue(granted.result(timeout=3)["ok"])
+        self.lid = True
+        for _ in range(8):
+            self.tick()
+        writer = self.collector.active.writer
+        ended = self.command("end")
+        writer.finished.result(timeout=10)
+        self.tick()
+        self.assertTrue(ended.result()["archive_ready"])
+        path = trip_path(self.data_dir, trip_id)
+        with closing(open_readonly(path)) as db:
+            trip = read_trip(db)
+            self.assertEqual((trip["source"], trip["scenario"]), ("hardware", "hardware"))
+            self.assertEqual(json.loads(trip["hardware_json"]), {"accel_range_g": 8})
+            diagnostic = json.loads(db.execute("SELECT detail_json FROM diagnostics").fetchone()[0])
+            self.assertEqual(diagnostic["temperature_overwritten"], 1)
+            events = [row[0] for row in db.execute("SELECT kind FROM events ORDER BY id")]
+            self.assertEqual(events, ["SIGN_REQUEST", "GRANT_DENIED", "GRANT", "OPEN_OK"])
+            self.assertFalse(db.execute("PRAGMA foreign_key_check").fetchall())
+        with ZipFile(path.parent / "evidence.zip") as archive:
+            self.assertIn("temperature_delay_ms", archive.read("diagnostics.csv").decode("utf-8-sig"))
+            report = archive.read("report.md").decode("utf-8")
+            self.assertIn("hardware / 传感器实测", report)
+            self.assertIn("receiver_a", report)
+            replay = self.data_dir / "replay.csv"
+            replay.write_bytes(archive.read("samples.csv"))
+        monitor, _ = evaluate(list(read_frames(replay)), Settings())
+        self.assertEqual([event["kind"] for event in monitor.events], events)
+
+    def test_same_millisecond_keeps_command_and_temperature_for_next_frame(self):
+        trip_id = self.start()
+        grant = Future()
+        self.collector.commands.put_nowait((Command("grant", "receiver_a", trip_id), grant))
+        self.worker.publish(23, self.now)
+        self.collector.tick(self.now)
+        self.assertFalse(grant.done())
+        self.assertIsNotNone(self.worker.pending)
+        self.tick()
+        self.assertTrue(grant.result(timeout=3)["ok"])
+        self.assertIsNone(self.worker.pending)
+
+    def test_output_failure_still_commits_interrupted_trip(self):
+        trip_id = self.start()
+        writer = self.collector.active.writer
+        self.output.set.side_effect = OSError("GPIO write failed")
+        # 使用正式 run 清理路径，而不是测试内手动完成写端。
+        with (patch("blackbox.collector.monotonic", return_value=self.now + 0.02),
+              self.assertLogs("blackbox.collector", level="ERROR"), self.assertRaises(OSError)):
+            self.collector.run()
+        writer.thread.join(timeout=5)
+        self.assertFalse(writer.thread.is_alive())
+        with closing(open_readonly(trip_path(self.data_dir, trip_id))) as db:
+            self.assertEqual(read_trip(db)["status"], "INTERRUPTED")
+            self.assertIn("GPIO write failed", read_trip(db)["error"])
+
+    def test_end_output_failure_interrupts_trip_without_double_receipt(self):
+        for failure in (OSError("OFF failed"), RuntimeError("output thread failed")):
+            with self.subTest(failure=failure):
+                trip_id = self.start()
+                writer = self.collector.active.writer
+                self.output.set.side_effect = failure
+                ended = self.command("end")
+                self.assertFalse(ended.result()["ok"])
+                self.assertEqual(writer.finished.result(timeout=5), "INTERRUPTED")
+                self.output.set.side_effect = None
+                self.tick()
+                self.assertIsNone(self.collector.active)
+                self.assertFalse(writer.complete)
+                self.assertFalse((trip_path(self.data_dir, trip_id).parent / "evidence.zip").exists())
+
+
+class HardwareDashboardTest(unittest.TestCase):
+    def test_hardware_form_has_no_simulator_actions(self):
+        from streamlit.testing.v1 import AppTest
+        app = AppTest.from_string("""
+from pathlib import Path
+from blackbox.dashboard import new_trip
+new_trip(Path('.'), 'test-session', 'hardware')
+""").run()
+        self.assertFalse(app.exception)
+        self.assertEqual(app.selectbox[1].options, ["传感器实测"])
+        self.assertNotIn("模拟合盖", [button.label for button in app.button])
+        with patch("blackbox.dashboard.request", return_value={"ok": False, "message": "箱盖尚未确认闭合"}) as request:
+            app.button[0].click().run()
+            self.assertEqual(request.call_args.kwargs["scenario"], "hardware")
+            self.assertEqual(app.session_state["command_message"], (False, "箱盖尚未确认闭合"))

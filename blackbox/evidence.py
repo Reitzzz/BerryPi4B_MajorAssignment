@@ -55,6 +55,11 @@ def write_csvs(db, out):
             writer = csv.writer(stream)
             writer.writerow(fields)
             writer.writerows(db.execute(f"SELECT {', '.join(fields)} FROM {table} ORDER BY {order}"))
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='diagnostics' AND type='table'").fetchone():
+        with (out / "diagnostics.csv").open("w", encoding="utf-8-sig", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(("t_ms", "detail_json"))
+            writer.writerows(db.execute("SELECT t_ms, detail_json FROM diagnostics ORDER BY t_ms"))
 
 
 def reading(value, unit):
@@ -91,6 +96,12 @@ def render_report(db, trip_id, input_name, input_type, trip_settings, *, include
     if not timeline:
         report_lines.append("| — | — | 本趟未触发事件 | — | — | — |")
     if include_actors:
+        metadata = dict(db.execute("SELECT * FROM trip").fetchone())
+        if metadata.get("hardware_json"):
+            report_lines.extend(["", "## 采集配置", "", "声光列记录软件命令，实际灯鸣须结合现场验收。",
+                                 "", "```json", json.dumps(json.loads(metadata["hardware_json"]),
+                                                         ensure_ascii=False, indent=2), "```",
+                                 "", "温度交接延迟、覆盖次数和通道缺测原因见 diagnostics.csv。"])
         grants = db.execute("""
             SELECT e.id, e.t_ms, e.kind, s.grant_actor
             FROM events AS e JOIN samples AS s ON s.t_ms = e.t_ms
@@ -157,4 +168,6 @@ def make_archive(out):
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
         for filename in ("trip.sqlite", "samples.csv", "events.csv", "timeline.png", "report.md"):
             bundle.write(out / filename, arcname=filename)
+        if (out / "diagnostics.csv").is_file():
+            bundle.write(out / "diagnostics.csv", arcname="diagnostics.csv")
     return archive

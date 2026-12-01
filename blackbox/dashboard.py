@@ -84,14 +84,18 @@ def send(data_dir, token, action, **fields):
     return result
 
 
-def new_trip(data_dir, token):
-    if st.button("模拟合盖", key="idle_close"):
+def new_trip(data_dir, token, mode="simulator"):
+    hardware = mode == "hardware"
+    if hardware:
+        st.info("传感器实测：请静置箱体、合盖，待箱温稳定后开始运输。")
+    elif st.button("模拟合盖", key="idle_close"):
         if send(data_dir, token, "set_lid", trip_id=None, open=False)["ok"]:
             st.session_state["command_message"] = True, "采集端已确认合盖。"
     with st.form("start"):
         receiver = st.selectbox("指定收货人", ["receiver_a"])
         scenario = st.selectbox(
-            "输入方式", ["manual", "demo"], format_func=lambda mode: "手动仿真" if mode == "manual" else "固定行程回放（24 秒）"
+            "输入方式", ["hardware"] if hardware else ["manual", "demo"],
+            format_func=lambda mode: {"manual": "手动仿真", "demo": "固定行程回放（24 秒）", "hardware": "传感器实测"}[mode]
         )
         with st.expander("本趟判定阈值"):
             shock = st.number_input("冲击（g）", min_value=1.51, max_value=16.0, value=DEFAULTS.shock_g)
@@ -167,7 +171,8 @@ def show_active(data_dir, token, actor, trip):
             if stale:
                 st.warning("暂未收到新采样，以下为最后一次提交的数据。")
             buzzer = "蜂鸣请求" if sample["buzzer"] else "静音"
-            st.text(f"模拟声光  {LED_NAMES[sample['led']]} · {buzzer}")
+            output_label = "声光命令" if trip["source"] == "hardware" else "模拟声光"
+            st.text(f"{output_label}  {LED_NAMES[sample['led']]} · {buzzer}")
             st.caption(f"行程 {sample['t_ms']/1000:.2f} s · 最近提交 {latest:%H:%M:%S} UTC")
             if sample["phase"] == "AUTHORIZED":
                 remaining = max(0, metadata["grant_until_ms"] - sample["t_ms"])
@@ -262,7 +267,16 @@ def status_view(data_dir, accounts, token):
             show_active(data_dir, token, actor, active)
         elif actor == "shipper":
             st.header("发运")
-            new_trip(data_dir, token)
+            try:
+                runtime = request(socket_path(data_dir), token, "status")
+            except (OSError, ValueError):
+                st.error("采集进程不可达，暂不能发运。运输记录仍可查看。")
+            else:
+                if runtime.get("ok") and runtime.get("mode") in ("hardware", "simulator"):
+                    st.caption("箱盖已确认闭合" if runtime.get("lid_closed") else "箱盖尚未确认闭合")
+                    new_trip(data_dir, token, runtime["mode"])
+                else:
+                    st.error(runtime.get("message", "无法确认采集模式，请检查采集进程版本。"))
         else:
             st.info("等待发运人开始运输。")
         show_history(data_dir, token, actor, trips)

@@ -1,6 +1,6 @@
 import argparse
 from concurrent.futures import Future
-from contextlib import closing
+from contextlib import closing, ExitStack
 from dataclasses import dataclass, field
 import logging
 import os
@@ -8,6 +8,7 @@ from pathlib import Path
 from queue import Empty, Full, Queue
 import sqlite3
 import stat
+import signal
 from threading import Event, Lock, Thread, Timer
 from time import monotonic
 
@@ -77,7 +78,7 @@ class ActiveTrip:
 
 
 class Collector:
-    def __init__(self, data_dir):
+    def __init__(self, data_dir, hardware=None):
         self.data_dir = data_dir
         self.commands = Queue(maxsize=32)
         self.command_guard = Lock()
@@ -87,7 +88,9 @@ class Collector:
         self.preflight = DebouncedSwitch()
         self.pending_lid = None
         self.active = None
-        self.output = SimulatedOutput()
+        self.hardware = hardware
+        self.mode = "hardware" if hardware is not None else "simulator"
+        self.output = hardware.output if hardware is not None else SimulatedOutput()
 
     def submit(self, command):
         reply = Future()
@@ -101,6 +104,8 @@ class Collector:
         return reply.result(timeout=REQUEST_TIMEOUT - 1)
 
     def start(self, command, reply, now):
+        if (command.scenario == "hardware") != (self.mode == "hardware"):
+            raise Rejected("发运输入方式与采集进程模式不符")
         if self.active is not None:
             if self.active.trip_id == command.trip_id and (
                 command.settings == self.active.command.settings and command.scenario == self.active.command.scenario
@@ -119,14 +124,20 @@ class Collector:
         if self.preflight.value is not False or self.preflight.candidate is not False:
             raise Rejected("箱盖尚未确认闭合")
         self.active = ActiveTrip(
-            command, TripMonitor(command.settings), TripWriter(path, command.trip_id, command.settings, command.scenario), now, [reply]
+            command, TripMonitor(command.settings),
+            TripWriter(path, command.trip_id, command.settings, command.scenario,
+                       hardware_config=self.hardware.metadata if self.hardware is not None else None), now, [reply]
         )
 
     def end(self, command, reply):
         if self.active is not None and self.active.trip_id == command.trip_id:
+            try:
+                self.output.set("OFF")
+            except (OSError, RuntimeError) as error:
+                self.active.writer.finish(False, f"关闭声光失败：{error}")
+                raise
             self.active.writer.finish(True)
             self.active.end_replies.append(reply)
-            self.output.set("OFF")
             return
         path = trip_path(self.data_dir, command.trip_id)
         if path.exists():
@@ -144,6 +155,12 @@ class Collector:
         raise Rejected("未找到该行程")
 
     def handle_command(self, command, reply, now):
+        if command.action == "status":
+            reply.set_result({"ok": True, "mode": self.mode, "lid_closed":
+                              self.preflight.value is False and self.preflight.candidate is False})
+            return None
+        if self.mode == "hardware" and command.action in ("set_lid", "press_button"):
+            raise Rejected("硬件模式不接受模拟箱盖或按钮命令")
         if command.action == "start":
             self.start(command, reply, now)
             return None
@@ -171,14 +188,23 @@ class Collector:
         reply.set_result({"ok": True})
         return None
 
-    def tick(self, now):
-        self.preflight.update(int(now * 1000), self.lid_open, PREFLIGHT_SETTINGS)
+    def tick(self, now=None):
+        reading = self.hardware.input.read() if self.hardware is not None else None
+        now = monotonic() if now is None else now
+        lid = reading[1] if reading is not None else self.lid_open
+        self.preflight.update(int(now * 1000), lid, PREFLIGHT_SETTINGS)
         if self.pending_lid is not None and self.preflight.value is self.lid_open:
             self.pending_lid.set_result({"ok": True})
             self.pending_lid = None
         active = self.active
         if active is not None and self.check_writer(active):
             self.active = None
+        # 同毫秒不得消费授权或温度槽；下一周期按真实时刻继续。
+        active = self.active
+        if active is not None and active.monitor.last_t is not None and (
+            int((now - active.started_at) * 1000) <= active.monitor.last_t
+        ):
+            return
         pending_grant = None
         try:
             command, reply = self.commands.get_nowait()
@@ -187,15 +213,15 @@ class Collector:
         else:
             try:
                 pending_grant = self.handle_command(command, reply, now)
-            except (OSError, ValueError, sqlite3.Error) as error:
+            except (OSError, ValueError, sqlite3.Error, RuntimeError) as error:
                 reply.set_result({"ok": False, "message": str(error)})
         active = self.active
         if active is not None and not active.writer.stopping.is_set():
-            self.sample(active, now, pending_grant)
+            self.sample(active, now, pending_grant, reading)
         elif pending_grant is not None:
             pending_grant[1].set_result({"ok": False, "message": "行程记录已停止"})
 
-    def check_writer(self, active):
+    def check_writer(self, active, *, update_output=True):
         writer = active.writer
         if writer.ready.done():
             error = writer.ready.exception()
@@ -215,22 +241,30 @@ class Collector:
             result = {"ok": False, "message": f"行程未能生成报告：{error}"}
         for reply in active.end_replies:
             reply.set_result(result)
-        self.output.set("OFF")
+        active.end_replies.clear()
+        if update_output:
+            self.output.set("OFF")
         self.button_until = 0
         return True
 
-    def sample(self, active, now, pending_grant):
+    def sample(self, active, now, pending_grant, reading=None):
         t_ms = int((now - active.started_at) * 1000)
-        accel, temp, lid_open = UPRIGHT, 22.0, self.lid_open
-        button = now < self.button_until
-        if active.command.scenario == "demo":
-            accel = value_at(t_ms, DEMO_SCENARIO.accel, UPRIGHT)
-            temp = value_at(t_ms, DEMO_SCENARIO.temp, temp)
-            lid_open = value_at(t_ms, DEMO_SCENARIO.lid, False)
-        slot = t_ms // 1000
-        if slot == active.last_temp_slot:
-            temp = None
-        active.last_temp_slot = slot
+        diagnostics = {}
+        if reading is not None:
+            accel, lid_open, button, diagnostics = reading
+            temp, temperature_diagnostics = self.hardware.input.temperature.take(now, active.started_at)
+            diagnostics = diagnostics | temperature_diagnostics
+        else:
+            accel, temp, lid_open = UPRIGHT, 22.0, self.lid_open
+            button = now < self.button_until
+            if active.command.scenario == "demo":
+                accel = value_at(t_ms, DEMO_SCENARIO.accel, UPRIGHT)
+                temp = value_at(t_ms, DEMO_SCENARIO.temp, temp)
+                lid_open = value_at(t_ms, DEMO_SCENARIO.lid, False)
+            slot = t_ms // 1000
+            if slot == active.last_temp_slot:
+                temp = None
+            active.last_temp_slot = slot
         actor, future = pending_grant if pending_grant else (None, None)
         monitor = active.monitor
         update = monitor.feed_update(Frame(t_ms, accel, temp, lid_open, button, actor))
@@ -238,7 +272,7 @@ class Collector:
         if future is not None:
             grant = next(event for event in update.new_events if event["kind"] in ("GRANT", "GRANT_DENIED"))
             reply = future, {"ok": grant["kind"] == "GRANT", "message": grant["detail"]}
-        record = Record(update, monitor.baseline, monitor.reference, monitor.sign_requested, monitor.grant_end)
+        record = Record(update, monitor.baseline, monitor.reference, monitor.sign_requested, monitor.grant_end, diagnostics)
         try:
             active.writer.record(record, reply)
         except RuntimeError as error:
@@ -252,11 +286,15 @@ class Collector:
         self.output.set(update.sample[-2], active.started_at + deadline_ms / 1000 if deadline_ms is not None else None)
 
     def run(self):
+        failure = "采集进程停止"
         try:
             while not self.stop.is_set():
                 now = monotonic()
-                self.tick(now)
+                self.tick()
                 self.stop.wait(max(0, PERIOD - (monotonic() - now)))
+        except Exception as error:
+            failure = f"采集异常：{error}"
+            raise
         finally:
             with self.command_guard:
                 self.stop.set()
@@ -266,22 +304,42 @@ class Collector:
                     except Empty:
                         break
                     reply.set_result({"ok": False, "message": STOPPED_MESSAGE})
-            self.output.set("OFF")
+            try:
+                self.output.set("OFF")
+            except (OSError, RuntimeError):
+                LOG.exception("关闭输出失败，继续保存中断记录")
             if self.pending_lid is not None:
                 self.pending_lid.set_result({"ok": False, "message": STOPPED_MESSAGE})
             if self.active is not None:
                 writer = self.active.writer
-                writer.finish(False, "采集进程停止")
+                writer.finish(False, failure)
                 writer.thread.join()
-                self.check_writer(self.active)
+                self.check_writer(self.active, update_output=False)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="运行运输黑匣子 VM 采集进程")
+    parser = argparse.ArgumentParser(description="运行运输黑匣子采集进程")
     parser.add_argument("--data-dir", type=Path, default=Path("data"))
+    parser.add_argument("--mode", choices=("simulator", "hardware"), default="simulator")
+    parser.add_argument("--hardware-config", type=Path)
+    parser.add_argument("--check-config", action="store_true", help="仅校验硬件配置，不访问设备")
     args = parser.parse_args()
     data_dir = args.data_dir.resolve()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+    config = None
+    if args.mode == "hardware" or args.check_config:
+        if args.hardware_config is None:
+            parser.error("硬件模式须指定 --hardware-config")
+        from .hardware import HardwareConfig
+        try:
+            config = HardwareConfig.load(args.hardware_config)
+        except (OSError, ValueError) as error:
+            parser.exit(1, f"硬件配置无效：{error}\n")
+    elif args.hardware_config is not None:
+        parser.error("--hardware-config 须与 --mode hardware 或 --check-config 一起使用")
+    if args.check_config:
+        print("硬件配置格式通过；尚未访问或验证实际设备。")
+        return
     if os.name != "posix":
         parser.exit(1, "采集入口需要支持 Unix 域套接字的 Linux 环境。\n")
     try:
@@ -291,7 +349,7 @@ def main():
     except (OSError, ValueError) as error:
         parser.exit(1, f"无法读取采集账号配置：{error}\n")
     path = socket_path(data_dir)
-    with own_data_dir(data_dir):
+    with own_data_dir(data_dir), ExitStack() as resources:
         recover_interrupted(data_dir)
         path.parent.mkdir(mode=0o700, exist_ok=True)
         if path.parent.stat().st_mode & 0o077:
@@ -300,7 +358,16 @@ def main():
             if not stat.S_ISSOCK(path.lstat().st_mode):
                 parser.exit(1, "控制地址已被其他文件占用。\n")
             path.unlink()
-        collector = Collector(data_dir)
+        hardware = None
+        if args.mode == "hardware":
+            from .hardware import Hardware
+            try:
+                hardware = resources.enter_context(Hardware(config))
+            except (OSError, ValueError, RuntimeError) as error:
+                parser.exit(1, f"硬件初始化失败：{error}\n")
+        collector = Collector(data_dir, hardware)
+        previous = signal.signal(signal.SIGTERM, lambda *_: collector.stop.set())
+        resources.callback(signal.signal, signal.SIGTERM, previous)
         with unix_server(path, accounts, collector) as server:
             path.chmod(0o600)
             thread = Thread(target=server.serve_forever, name="control")

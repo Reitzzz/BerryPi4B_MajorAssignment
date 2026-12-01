@@ -11,7 +11,8 @@ from blackbox.storage import TripWriter, own_data_dir, trip_path
 
 
 class DashboardHistoryTest(unittest.TestCase):
-    def test_unreadable_history_keeps_start_and_live_controls_available(self):
+    @patch("blackbox.dashboard.request", return_value={"ok": True, "mode": "simulator", "lid_closed": True})
+    def test_unreadable_history_keeps_start_and_live_controls_available(self, request):
         with TemporaryDirectory(prefix="bb-view-") as directory:
             data_dir = Path(directory)
             broken_id = f"TR-{uuid4().hex}"

@@ -1,6 +1,6 @@
 from concurrent.futures import Future
 from contextlib import closing, contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import json
 import logging
@@ -22,7 +22,7 @@ TRIP_ID = re.compile(r"TR-[0-9a-f]{32}")
 
 
 def scenario_name(scenario):
-    return "固定行程回放" if scenario == "demo" else "手动仿真"
+    return {"demo": "固定行程回放", "manual": "手动仿真", "hardware": "传感器实测"}[scenario]
 
 
 def scenario_from_trip(trip):
@@ -135,14 +135,16 @@ class Record:
     reference: tuple | None
     sign_requested: bool
     grant_until: int
+    diagnostics: dict = field(default_factory=dict)
 
 
 class TripWriter:
-    def __init__(self, path, trip_id, settings, scenario):
+    def __init__(self, path, trip_id, settings, scenario, *, hardware_config=None):
         self.path = path
         self.trip_id = trip_id
         self.settings = settings
         self.scenario = scenario
+        self.hardware_config = hardware_config
         self.queue = Queue(maxsize=500)
         self.ready = Future()
         self.finished = Future()
@@ -177,20 +179,25 @@ class TripWriter:
             for column in (
                 "status TEXT NOT NULL", "started_utc TEXT NOT NULL", "ended_utc TEXT",
                 "last_commit_utc TEXT", "last_t_ms INTEGER", "sign_requested INTEGER NOT NULL DEFAULT 0",
-                "grant_until_ms INTEGER", "error TEXT", "scenario TEXT NOT NULL",
+                "grant_until_ms INTEGER", "error TEXT", "scenario TEXT NOT NULL", "hardware_json TEXT",
             ):
                 db.execute(f"ALTER TABLE trip ADD COLUMN {column}")
             db.execute("PRAGMA user_version=1")
+            db.execute("CREATE TABLE diagnostics (t_ms INTEGER PRIMARY KEY REFERENCES samples(t_ms), detail_json TEXT NOT NULL)")
             db.execute(
-                """INSERT INTO trip (id, name, source, settings_json, status, started_utc, scenario)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (self.trip_id, scenario_name(self.scenario), "simulator", json.dumps(asdict(self.settings)),
-                 "RUNNING", utc_now(), self.scenario),
+                """INSERT INTO trip (id, name, source, settings_json, status, started_utc, scenario, hardware_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (self.trip_id, scenario_name(self.scenario), "hardware" if self.scenario == "hardware" else "simulator",
+                 json.dumps(asdict(self.settings)), "RUNNING", utc_now(), self.scenario,
+                 json.dumps(self.hardware_config) if self.hardware_config is not None else None),
             )
 
     def write_batch(self, db, batch):
         with db:
             db.executemany(SAMPLE_INSERT, (record.update.sample for record, _ in batch))
+            db.executemany("INSERT INTO diagnostics VALUES (?, ?)",
+                           ((record.update.sample[0], json.dumps(record.diagnostics, ensure_ascii=False))
+                            for record, _ in batch if record.diagnostics))
             for record, _ in batch:
                 db.executemany(EVENT_INSERT, record.update.new_events)
                 db.executemany("UPDATE events SET peak_g=:peak_g, peak_ms=:peak_ms WHERE id=:id",

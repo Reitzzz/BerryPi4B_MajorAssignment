@@ -1,0 +1,269 @@
+"""Linux device adapters. Optional native dependencies are loaded only on opening hardware."""
+
+from contextlib import ExitStack
+from dataclasses import asdict, dataclass, fields
+import json
+import logging
+from pathlib import Path
+import re
+import struct
+from threading import Event, Lock, Thread
+from time import monotonic, sleep
+
+
+LOG = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class HardwareConfig:
+    i2c_bus: int = 1
+    imu_address: int = 0x68
+    accel_range_g: int = 8
+    dlpf: int = 3
+    gpio_chip: str = "/dev/gpiochip0"
+    gpio_label: str = "pinctrl-bcm2711"
+    lid_pin: int = 17
+    button_pin: int = 27
+    red_pin: int = 22
+    green_pin: int = 23
+    blue_pin: int = 24
+    buzzer_pin: int = 25
+    lid_active_low: bool = False
+    button_active_low: bool = True
+    rgb_active_low: bool = False
+    buzzer_active_low: bool = False
+    lid_bias: str = "disabled"
+    button_bias: str = "pull_up"
+    w1_device: str | None = None
+
+    @classmethod
+    def load(cls, path):
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or raw.keys() - {item.name for item in fields(cls)}:
+            raise ValueError("硬件配置必须是仅含已知字段的 JSON 对象")
+        config = cls(**raw)
+        for item in fields(cls):
+            value = getattr(config, item.name)
+            expected = type(getattr(cls(), item.name))
+            if item.name != "w1_device" and type(value) is not expected:
+                raise ValueError(f"硬件配置 {item.name} 类型无效")
+        if not 0 <= config.i2c_bus <= 255 or config.imu_address not in (0x68, 0x69):
+            raise ValueError("MPU6050 总线或地址无效")
+        if config.accel_range_g not in (2, 4, 8, 16) or not 1 <= config.dlpf <= 6:
+            raise ValueError("MPU6050 量程须为 2/4/8/16 g，DLPF 须为 1..6")
+        pins = [getattr(config, name) for name in (
+            "lid_pin", "button_pin", "red_pin", "green_pin", "blue_pin", "buzzer_pin")]
+        if len(set(pins)) != len(pins) or any(not 0 <= pin <= 27 or pin in (2, 3, 4) for pin in pins):
+            raise ValueError("GPIO 引脚须互不重复，且不能占用 I²C BCM2/3 或 1-Wire BCM4")
+        if any(bias not in ("disabled", "pull_up", "pull_down") for bias in (config.lid_bias, config.button_bias)):
+            raise ValueError("输入 bias 须为 disabled/pull_up/pull_down")
+        if not re.fullmatch(r"/dev/gpiochip\d+", config.gpio_chip) or not config.gpio_label:
+            raise ValueError("须指定 GPIO 字符设备路径和预期芯片标签")
+        if config.w1_device is not None and (
+            not isinstance(config.w1_device, str) or
+            not re.fullmatch(r"/sys/bus/w1/devices/28-[0-9a-f]{12}", config.w1_device)
+        ):
+            raise ValueError("w1_device 须为 DS18B20 的 sysfs 目录或 null（唯一探头自动识别）")
+        return config
+
+
+class MPU6050:
+    def __init__(self, bus, address, range_g, dlpf):
+        self.bus, self.address = bus, address
+        self.scale = 32768 / range_g
+        if bus.read_byte_data(address, 0x75) != 0x68:
+            raise ValueError("WHO_AM_I 与 MPU6050 不符，请核对设备和 I²C 地址")
+        bus.write_byte_data(address, 0x6B, 0x80)
+        sleep(0.1)
+        # PLL 时钟、全轴开启、关闭 FIFO，启用 DATA_RDY 状态供轮询，50 Hz 更新。
+        settings = {0x6B: 1, 0x6C: 0, 0x1A: dlpf, 0x19: 19,
+                    0x1B: 0, 0x1C: (2, 4, 8, 16).index(range_g) << 3, 0x23: 0, 0x38: 1, 0x6A: 0}
+        for register, value in settings.items():
+            bus.write_byte_data(address, register, value)
+            if bus.read_byte_data(address, register) != value:
+                raise OSError(f"MPU6050 寄存器 0x{register:02x} 配置回读不符")
+        sleep(0.1)
+
+    def read(self):
+        # DATA_RDY 清零后只消费新的测量，主循环迟到不补采历史帧。
+        if not self.bus.read_byte_data(self.address, 0x3A) & 1:
+            return None
+        raw = bytes(self.bus.read_i2c_block_data(self.address, 0x3B, 6))
+        if len(raw) != 6:
+            raise OSError("MPU6050 加速度读数不完整")
+        return tuple(value / self.scale for value in struct.unpack(">hhh", raw))
+
+
+def read_temperature(path):
+    """w1_slave 的一次 open/read 发起转换；失败时第二行可能仍是旧读数。"""
+    lines = path.read_text(encoding="ascii").splitlines()
+    if len(lines) != 2 or not lines[0].endswith("YES"):
+        raise ValueError("DS18B20 转换或 CRC 校验失败")
+    scratchpad = lines[0].split(" : ", 1)[0].split()
+    match = re.search(r"\bt=(-?\d+)$", lines[1])
+    if len(scratchpad) != 9 or match is None:
+        raise ValueError("DS18B20 返回格式无效")
+    values = bytes(int(value, 16) for value in scratchpad)
+    value = int(match[1]) / 1000
+    # 内核文档定义的转换失败特征，不按 85°C 数值本身过滤有效测温。
+    if values[6] == 0x0C and value in (85.0, 127.937):
+        raise ValueError("DS18B20 尚无有效转换结果")
+    if not -55 <= value <= 125:
+        raise ValueError("DS18B20 温度超出器件量程")
+    return value
+
+
+class TemperatureWorker:
+    """只有最新一次完成的转换可交接，成功和失败均覆盖旧槽。"""
+    def __init__(self, read, clock=monotonic):
+        self.read, self.clock = read, clock
+        self.lock, self.stop = Lock(), Event()
+        self.pending = None
+        self.overwritten = 0
+        self.thread = Thread(target=self.run, name="temperature", daemon=True)
+        self.failure = None
+
+    def publish(self, value, completed, error=None):
+        with self.lock:
+            if self.pending is not None:
+                self.overwritten += 1
+            self.pending = value, completed, error
+
+    def take(self, now, started):
+        if self.failure is not None:
+            raise RuntimeError("温度采集线程异常退出") from self.failure
+        with self.lock:
+            if self.pending is not None and self.pending[1] > now:
+                return None, {}
+            pending, self.pending = self.pending, None
+            overwritten, self.overwritten = self.overwritten, 0
+        if pending is None:
+            return None, {}
+        value, completed, error = pending
+        delay = (now - completed) * 1000
+        if completed < started:
+            error = "转换在本趟开始前完成"
+        elif delay > 1000:
+            error = "转换结果超过一个采样周期"
+        diagnostic = {"temperature_completed_ms": round((completed - started) * 1000, 3),
+                      "temperature_delay_ms": round(delay, 3), "temperature_overwritten": overwritten}
+        if error:
+            diagnostic["temperature_error"] = error
+        return None if error else value, diagnostic
+
+    def run(self):
+        try:
+            while not self.stop.is_set():
+                began = self.clock()
+                try:
+                    value, error = self.read(), None
+                except (OSError, ValueError) as failure:
+                    value, error = None, str(failure)
+                self.publish(value, self.clock(), error)
+                self.stop.wait(max(0, 1 - (self.clock() - began)))
+        except Exception as error:
+            self.failure = error
+            LOG.exception("温度线程终止")
+
+    def close(self):
+        self.stop.set()
+        if self.thread.ident is not None:
+            self.thread.join(timeout=2)
+            if self.thread.is_alive():
+                LOG.error("温度读取仍阻塞；已停止消费，退出时由操作系统释放 sysfs 读取")
+
+
+class GPIO:
+    def __init__(self, config, gpiod):
+        self.config, self.gpiod = config, gpiod
+        self.lock = Lock()
+        direction, bias, value = gpiod.line.Direction, gpiod.line.Bias, gpiod.line.Value
+        with gpiod.Chip(config.gpio_chip) as chip:
+            if chip.get_info().label != config.gpio_label:
+                raise ValueError("GPIO 芯片标签不符，请核对 4B 的 gpiochip 与 BCM 映射")
+        line_config = {
+            config.lid_pin: gpiod.LineSettings(direction=direction.INPUT, active_low=config.lid_active_low,
+                                             bias=getattr(bias, config.lid_bias.upper())),
+            config.button_pin: gpiod.LineSettings(direction=direction.INPUT, active_low=config.button_active_low,
+                                                bias=getattr(bias, config.button_bias.upper())),
+        }
+        for pin in (config.red_pin, config.green_pin, config.blue_pin, config.buzzer_pin):
+            active_low = config.buzzer_active_low if pin == config.buzzer_pin else config.rgb_active_low
+            line_config[pin] = gpiod.LineSettings(direction=direction.OUTPUT, active_low=active_low,
+                                                output_value=value.INACTIVE)
+        self.request = gpiod.request_lines(config.gpio_chip, consumer="transport-blackbox", config=line_config)
+
+    def read(self):
+        with self.lock:
+            return tuple(value == self.gpiod.line.Value.ACTIVE for value in
+                         self.request.get_values([self.config.lid_pin, self.config.button_pin]))
+
+    def write(self, red, green, blue, buzzer):
+        cfg, value = self.config, self.gpiod.line.Value
+        with self.lock:
+            self.request.set_values({pin: value.ACTIVE if on else value.INACTIVE for pin, on in
+                                     zip((cfg.red_pin, cfg.green_pin, cfg.blue_pin, cfg.buzzer_pin),
+                                         (red, green, blue, buzzer))})
+
+    def close(self):
+        try:
+            self.write(False, False, False, False)
+        finally:
+            self.request.release()
+
+
+class HardwareInput:
+    def __init__(self, imu, gpio, temperature):
+        self.imu, self.gpio, self.temperature = imu, gpio, temperature
+
+    def read(self):
+        errors = {}
+        try:
+            accel = self.imu.read()
+        except OSError as error:
+            accel = None
+            errors["imu_error"] = str(error)
+        try:
+            lid, button = self.gpio.read()
+        except OSError as error:
+            lid = button = None
+            errors["gpio_error"] = str(error)
+        return accel, lid, button, errors
+
+
+class Hardware:
+    def __init__(self, config):
+        self.config = config
+        self.resources = ExitStack()
+
+    def __enter__(self):
+        from .outputs import HardwareOutput
+        try:
+            import gpiod
+            from smbus2 import SMBus
+        except ImportError as error:
+            raise RuntimeError("硬件模式需要 requirements-hardware.txt 中的依赖") from error
+        try:
+            gpio = GPIO(self.config, gpiod)
+            self.resources.callback(gpio.close)
+            bus = SMBus(self.config.i2c_bus)
+            self.resources.callback(bus.close)
+            imu = MPU6050(bus, self.config.imu_address, self.config.accel_range_g, self.config.dlpf)
+            candidates = ([Path(self.config.w1_device)] if self.config.w1_device else
+                          sorted(Path("/sys/bus/w1/devices").glob("28-*")))
+            if len(candidates) != 1 or not (candidates[0] / "w1_slave").is_file():
+                raise ValueError("须找到唯一 DS18B20，多个探头时请显式配置 w1_device")
+            temperature = TemperatureWorker(lambda: read_temperature(candidates[0] / "w1_slave"))
+            self.resources.callback(temperature.close)
+            temperature.thread.start()
+            self.output = HardwareOutput(gpio.write)
+            self.resources.callback(self.output.close)
+            self.input = HardwareInput(imu, gpio, temperature)
+            self.metadata = asdict(self.config) | {"w1_device": str(candidates[0])}
+            return self
+        except BaseException:
+            self.resources.close()
+            raise
+
+    def __exit__(self, *args):
+        return self.resources.__exit__(*args)

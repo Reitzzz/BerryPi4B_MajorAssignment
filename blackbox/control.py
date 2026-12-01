@@ -11,6 +11,7 @@ from .storage import TRIP_ID
 REQUEST_LIMIT = 4096
 REQUEST_TIMEOUT = 15
 FIELDS = {
+    "status": (set(), False),
     "start": ({"trip_id", "receiver_id", "scenario", "thresholds"}, True),
     "end": ({"trip_id"}, True),
     "grant": ({"trip_id"}, True),
@@ -45,8 +46,10 @@ def decode_request(raw, accounts):
     actor = accounts.identify(raw["token"])
     if actor is None:
         raise Rejected("请重新登录")
-    if action != "grant" and actor != "shipper":
+    if action not in ("grant", "status") and actor != "shipper":
         raise Rejected("该操作需要发运人账号")
+    if action == "status":
+        return Command(action, actor, None)
     trip_id = raw["trip_id"]
     if (requires_trip or trip_id is not None) and (
         not isinstance(trip_id, str) or not TRIP_ID.fullmatch(trip_id)
@@ -57,8 +60,8 @@ def decode_request(raw, accounts):
         if raw["receiver_id"] != "receiver_a":
             raise Rejected("请选择预设收货人")
         scenario = raw["scenario"]
-        if scenario not in ("manual", "demo"):
-            raise Rejected("未知仿真场景")
+        if scenario not in ("manual", "demo", "hardware"):
+            raise Rejected("未知输入方式")
         thresholds = raw["thresholds"]
         limits = {"shock_g": (1.5, 16), "tilt_deg": (30, 180), "rise_c": (1.0, 100)}
         if not isinstance(thresholds, dict) or not thresholds.keys() <= limits.keys():

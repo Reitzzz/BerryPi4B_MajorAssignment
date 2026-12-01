@@ -1,0 +1,21 @@
+{
+  "i2c_bus": 1,
+  "imu_address": 104,
+  "accel_range_g": 8,
+  "dlpf": 3,
+  "gpio_chip": "/dev/gpiochip0",
+  "gpio_label": "pinctrl-bcm2711",
+  "lid_pin": 17,
+  "button_pin": 27,
+  "red_pin": 22,
+  "green_pin": 23,
+  "blue_pin": 24,
+  "buzzer_pin": 25,
+  "lid_active_low": false,
+  "button_active_low": true,
+  "rgb_active_low": false,
+  "buzzer_active_low": false,
+  "lid_bias": "disabled",
+  "button_bias": "pull_up",
+  "w1_device": null
+}
