@@ -128,9 +128,14 @@ class Collector:
             TripWriter(path, command.trip_id, command.settings, command.scenario,
                        hardware_config=self.hardware.metadata if self.hardware is not None else None), now, [reply]
         )
+        if self.hardware is not None:
+            self.hardware.input.temperature.begin_trip(now)
 
     def end(self, command, reply):
         if self.active is not None and self.active.trip_id == command.trip_id:
+            if self.active.writer.stopping.is_set():
+                self.active.end_replies.append(reply)
+                return
             try:
                 self.output.set("OFF")
             except (OSError, RuntimeError) as error:
@@ -248,31 +253,37 @@ class Collector:
         return True
 
     def sample(self, active, now, pending_grant, reading=None):
-        t_ms = int((now - active.started_at) * 1000)
-        diagnostics = {}
-        if reading is not None:
-            accel, lid_open, button, diagnostics = reading
-            temp, temperature_diagnostics = self.hardware.input.temperature.take(now, active.started_at)
-            diagnostics = diagnostics | temperature_diagnostics
-        else:
-            accel, temp, lid_open = UPRIGHT, 22.0, self.lid_open
-            button = now < self.button_until
-            if active.command.scenario == "demo":
-                accel = value_at(t_ms, DEMO_SCENARIO.accel, UPRIGHT)
-                temp = value_at(t_ms, DEMO_SCENARIO.temp, temp)
-                lid_open = value_at(t_ms, DEMO_SCENARIO.lid, False)
-            slot = t_ms // 1000
-            if slot == active.last_temp_slot:
-                temp = None
-            active.last_temp_slot = slot
         actor, future = pending_grant if pending_grant else (None, None)
-        monitor = active.monitor
-        update = monitor.feed_update(Frame(t_ms, accel, temp, lid_open, button, actor))
-        reply = None
-        if future is not None:
-            grant = next(event for event in update.new_events if event["kind"] in ("GRANT", "GRANT_DENIED"))
-            reply = future, {"ok": grant["kind"] == "GRANT", "message": grant["detail"]}
-        record = Record(update, monitor.baseline, monitor.reference, monitor.sign_requested, monitor.grant_end, diagnostics)
+        try:
+            t_ms = int((now - active.started_at) * 1000)
+            diagnostics = {}
+            if reading is not None:
+                accel, lid_open, button, diagnostics = reading
+                temp, temperature_diagnostics = self.hardware.input.temperature.take(now, active.started_at)
+                diagnostics = diagnostics | temperature_diagnostics
+            else:
+                accel, temp, lid_open = UPRIGHT, 22.0, self.lid_open
+                button = now < self.button_until
+                if active.command.scenario == "demo":
+                    accel = value_at(t_ms, DEMO_SCENARIO.accel, UPRIGHT)
+                    temp = value_at(t_ms, DEMO_SCENARIO.temp, temp)
+                    lid_open = value_at(t_ms, DEMO_SCENARIO.lid, False)
+                slot = t_ms // 1000
+                if slot == active.last_temp_slot:
+                    temp = None
+                active.last_temp_slot = slot
+            monitor = active.monitor
+            update = monitor.feed_update(Frame(t_ms, accel, temp, lid_open, button, actor))
+            reply = None
+            if future is not None:
+                grant = next(event for event in update.new_events if event["kind"] in ("GRANT", "GRANT_DENIED"))
+                reply = future, {"ok": grant["kind"] == "GRANT", "message": grant["detail"]}
+            record = Record(update, monitor.baseline, monitor.reference, monitor.sign_requested, monitor.grant_end, diagnostics)
+        except BaseException as error:
+            # 记录尚未交给写端；先完成已出队命令的回执，再传播采样失败。
+            if future is not None:
+                future.set_result({"ok": False, "message": f"采样中断：{error or type(error).__name__}"})
+            raise
         try:
             active.writer.record(record, reply)
         except RuntimeError as error:

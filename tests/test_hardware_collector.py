@@ -3,6 +3,7 @@ from contextlib import closing
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -14,7 +15,7 @@ from blackbox.control import Command, Rejected, decode_request
 from blackbox.engine import Settings, evaluate
 from blackbox.hardware import TemperatureWorker
 from blackbox.inputs import read_frames
-from blackbox.storage import open_readonly, read_trip, trip_path
+from blackbox.storage import archive_trip, open_readonly, read_trip, trip_path
 
 
 class HardwareCollectorTest(unittest.TestCase):
@@ -65,14 +66,65 @@ class HardwareCollectorTest(unittest.TestCase):
             self.assertFalse(self.command(action, lid_open=True).result()["ok"])
         for scenario in ("manual", "demo"):
             response = self.command("start", trip_id=f"TR-{uuid4().hex}", settings=Settings(), scenario=scenario)
-            self.assertFalse(response.result()["ok"])
+            self.assertFalse(response.result(timeout=1)["ok"])
         simulator = Collector(self.data_dir)
+        self.addCleanup(lambda: (simulator.stop.set(), simulator.run()))
         with self.assertRaisesRegex(Rejected, "模式不符"):
             simulator.start(Command("start", "shipper", f"TR-{uuid4().hex}", Settings(), "hardware"), Future(), 0)
         accounts = SimpleNamespace(identify=lambda token: token if token == "visitor" else None)
         self.assertEqual(decode_request({"action": "status", "token": "visitor"}, accounts).actor, "visitor")
         with self.assertRaisesRegex(Rejected, "登录"):
             decode_request({"action": "status", "token": "unknown"}, accounts)
+
+    def test_status_requires_both_confirmed_and_candidate_closed(self):
+        for value in (None, False, True):
+            for candidate in (None, False, True):
+                with self.subTest(value=value, candidate=candidate):
+                    self.collector.preflight.value = value
+                    self.collector.preflight.candidate = candidate
+                    reply = Future()
+                    self.collector.handle_command(Command("status", "visitor", None), reply, self.now)
+                    self.assertEqual(reply.result()["lid_closed"], (value, candidate) == (False, False))
+
+    def test_new_trip_drops_idle_temperature_diagnostics_even_with_racing_completion(self):
+        for racing in (False, True):
+            with self.subTest(racing=racing):
+                for i in range(60):
+                    self.worker.publish(21, self.now - 60 + i)
+                sample = self.collector.sample
+                first = True
+
+                def collect(*args):
+                    nonlocal first
+                    if first and racing:
+                        self.worker.publish(22.5, args[1] + 0.005)
+                    first = False
+                    sample(*args)
+
+                with patch.object(self.collector, "sample", side_effect=collect):
+                    trip_id = self.start()
+                writer = self.collector.active.writer
+                ended = self.command("end")
+                writer.finished.result(timeout=10)
+                self.tick()
+                self.assertTrue(ended.result()["ok"])
+                with closing(open_readonly(trip_path(self.data_dir, trip_id))) as db:
+                    diagnostics = [json.loads(row[0]) for row in db.execute("SELECT detail_json FROM diagnostics")]
+                self.assertEqual(len(diagnostics), int(racing))
+                if racing:
+                    self.assertEqual(diagnostics[0]["temperature_overwritten"], 0)
+                    self.assertNotIn("temperature_error", diagnostics[0])
+
+    def test_repeated_start_keeps_current_temperature_slot(self):
+        self.start()
+        active = self.collector.active
+        self.worker.publish(23, self.now)
+        self.worker.publish(24, self.now)
+        reply = Future()
+        self.collector.start(active.command, reply, self.now)
+        self.assertEqual(self.worker.take(self.now, active.started_at)[0], 24)
+        self.collector.check_writer(active)
+        self.assertTrue(reply.result()["ok"])
 
     def test_missing_lid_cannot_start(self):
         self.lid = None
@@ -148,6 +200,64 @@ class HardwareCollectorTest(unittest.TestCase):
         with closing(open_readonly(trip_path(self.data_dir, trip_id))) as db:
             self.assertEqual(read_trip(db)["status"], "INTERRUPTED")
             self.assertIn("GPIO write failed", read_trip(db)["error"])
+
+    def test_grant_receipt_is_completed_when_temperature_fails_before_enqueue(self):
+        trip_id = self.start()
+        reply = Future()
+        self.collector.commands.put_nowait((Command("grant", "receiver_a", trip_id), reply))
+        self.worker.failure = ValueError("temperature worker crashed")
+        with (patch("blackbox.collector.monotonic", return_value=self.now + 0.02),
+              patch.object(self.collector.stop, "wait", side_effect=lambda _: self.collector.stop.set()),
+              self.assertRaisesRegex(RuntimeError, "温度采集线程")):
+            self.collector.run()
+        self.assertTrue(reply.done())
+        self.assertFalse(reply.result()["ok"])
+        self.assertIn("温度采集线程", reply.result()["message"])
+        with closing(open_readonly(trip_path(self.data_dir, trip_id))) as db:
+            self.assertEqual(read_trip(db)["status"], "INTERRUPTED")
+            self.assertEqual(db.execute("SELECT count(*) FROM events WHERE kind='GRANT'").fetchone()[0], 0)
+
+    def test_grant_receipt_stays_with_writer_after_enqueue_and_output_failure(self):
+        trip_id = self.start()
+        reply = Future()
+        self.collector.commands.put_nowait((Command("grant", "receiver_a", trip_id), reply))
+        self.output.set.side_effect = OSError("output failed after enqueue")
+        with (patch("blackbox.collector.monotonic", return_value=self.now + 0.02),
+              self.assertLogs("blackbox.collector", level="ERROR"), self.assertRaises(OSError)):
+            self.collector.run()
+        self.assertTrue(reply.result(timeout=1)["ok"])
+        with closing(open_readonly(trip_path(self.data_dir, trip_id))) as db:
+            self.assertEqual(read_trip(db)["status"], "INTERRUPTED")
+            self.assertEqual(db.execute("SELECT count(*) FROM events WHERE kind='GRANT'").fetchone()[0], 1)
+
+    def test_repeated_end_joins_first_completion_without_retouching_output(self):
+        trip_id = self.start()
+        active = self.collector.active
+        entered, release = Event(), Event()
+
+        def archive(path):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("test did not release archive")
+            return archive_trip(path)
+
+        with patch("blackbox.storage.archive_trip", side_effect=archive):
+            try:
+                first = self.command("end")
+                self.assertTrue(entered.wait(5))
+                calls = self.output.set.call_count
+                self.output.set.side_effect = RuntimeError("asynchronous output failure")
+                repeated = self.command("end")
+                self.assertFalse(repeated.done())
+                self.assertEqual(self.output.set.call_count, calls)
+            finally:
+                release.set()
+                active.writer.thread.join(timeout=10)
+        self.collector.check_writer(active, update_output=False)
+        self.assertEqual(first.result(), repeated.result())
+        self.assertTrue(first.result()["archive_ready"])
+        with closing(open_readonly(trip_path(self.data_dir, trip_id))) as db:
+            self.assertEqual(read_trip(db)["status"], "COMPLETED")
 
     def test_end_output_failure_interrupts_trip_without_double_receipt(self):
         for failure in (OSError("OFF failed"), RuntimeError("output thread failed")):

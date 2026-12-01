@@ -120,11 +120,21 @@ class TemperatureWorker:
         self.lock, self.stop = Lock(), Event()
         self.pending = None
         self.overwritten = 0
+        self.started = None
         self.thread = Thread(target=self.run, name="temperature", daemon=True)
         self.failure = None
 
+    def begin_trip(self, started):
+        with self.lock:
+            self.started = started
+            self.pending = None
+            self.overwritten = 0
+
     def publish(self, value, completed, error=None):
         with self.lock:
+            # 转换可能已完成，但到新行程清槽后才取得发布锁。
+            if self.started is not None and completed < self.started:
+                return
             if self.pending is not None:
                 self.overwritten += 1
             self.pending = value, completed, error

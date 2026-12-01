@@ -49,26 +49,32 @@ def main():
     environment = os.environ | {"BLACKBOX_DATA_DIR": str(data_dir)}
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 
-    def interrupted(*_):
-        raise KeyboardInterrupt
+    stopping = False
+
+    def request_stop(*_):
+        # 信号可在 Popen、登记清理或 wait 中送达；只置位，不抛异常或获取锁。
+        nonlocal stopping
+        stopping = True
 
     with ExitStack() as cleanup:
-        previous = signal.signal(signal.SIGTERM, interrupted)
-        cleanup.callback(signal.signal, signal.SIGTERM, previous)
+        for number in (signal.SIGTERM, signal.SIGINT):
+            previous = signal.signal(number, request_stop)
+            cleanup.callback(signal.signal, number, previous)
+        if stopping:
+            return
         collector = subprocess.Popen(collector_command, cwd=ROOT, env=environment)
         cleanup.callback(stop_child, collector)
-        try:
-            # 看板自行查询采集就绪状态；历史遗留套接字不能证明本次子进程已启动。
-            dashboard = subprocess.Popen(dashboard_command, cwd=ROOT, env=environment)
-            cleanup.callback(stop_child, dashboard)
-            LOG.info("采集模式 %s；看板监听 %s:%s；数据目录 %s", args.mode, args.host, args.port, data_dir)
-            while collector.poll() is None and dashboard.poll() is None:
-                sleep(0.2)
-            raise RuntimeError(f"子进程结束：collector={collector.poll()}, dashboard={dashboard.poll()}")
-        except KeyboardInterrupt:
-            LOG.info("停止看板与采集，等待记录收尾")
-        except RuntimeError as error:
-            parser.exit(1, f"{error}\n")
+        if stopping:
+            return
+        # 看板自行查询采集就绪状态；历史遗留套接字不能证明本次子进程已启动。
+        dashboard = subprocess.Popen(dashboard_command, cwd=ROOT, env=environment)
+        cleanup.callback(stop_child, dashboard)
+        LOG.info("采集模式 %s；看板监听 %s:%s；数据目录 %s", args.mode, args.host, args.port, data_dir)
+        while not stopping and collector.poll() is None and dashboard.poll() is None:
+            sleep(0.2)
+        if not stopping:
+            parser.exit(1, f"子进程结束：collector={collector.poll()}, dashboard={dashboard.poll()}\n")
+        LOG.info("停止看板与采集，等待记录收尾")
 
 
 if __name__ == "__main__":

@@ -49,6 +49,12 @@ class SensorTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "WHO_AM_I"):
             MPU6050(bus, 0x68, 8, 3)
 
+    def test_mpu_rejects_configuration_that_does_not_read_back(self):
+        bus = Mock()
+        bus.read_byte_data.side_effect = lambda address, register: 0x68 if register == 0x75 else 0
+        with patch("blackbox.hardware.sleep"), self.assertRaisesRegex(OSError, "0x6b.*回读不符"):
+            MPU6050(bus, 0x68, 8, 3)
+
     def test_temperature_crc_stale_scratchpad_and_valid_85(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "w1_slave"
@@ -67,6 +73,18 @@ class SensorTest(unittest.TestCase):
                     else:
                         self.assertEqual(read_temperature(path), expected)
 
+    def test_temperature_enforces_both_range_limits(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "w1_slave"
+            for value in (-55001, -55000, 125000, 125001):
+                with self.subTest(value=value):
+                    path.write_text(f"90 01 4b 46 7f ff 10 10 00 : crc=00 YES\nt={value}\n", encoding="ascii")
+                    if value in (-55001, 125001):
+                        with self.assertRaisesRegex(ValueError, "量程"):
+                            read_temperature(path)
+                    else:
+                        self.assertEqual(read_temperature(path), value / 1000)
+
     def test_temperature_handoff_latest_once_stale_and_racing_completion(self):
         worker = TemperatureWorker(lambda: 22)
         worker.publish(21, 10)
@@ -83,6 +101,33 @@ class SensorTest(unittest.TestCase):
         self.assertIn("开始前", worker.take(11.4, 11.3)[1]["temperature_error"])
         worker.publish(None, 12, "CRC failed")
         self.assertEqual(worker.take(12.01, 10)[0], None)
+
+    def test_trip_boundary_drops_idle_slot_and_delayed_old_publication(self):
+        worker = TemperatureWorker(lambda: 22)
+        worker.publish(20, 9)
+        worker.publish(21, 9.5)
+        worker.begin_trip(10)
+        self.assertEqual(worker.take(10, 10), (None, {}))
+        worker.publish(22, 10.01)
+        worker.publish(19, 9.9)  # 旧转换在清槽后才取得发布锁，不能覆盖新结果。
+        value, diagnostic = worker.take(10.02, 10)
+        self.assertEqual(value, 22)
+        self.assertEqual(diagnostic["temperature_overwritten"], 0)
+        worker.publish(23, 10.03)
+        worker.publish(24, 10.04)
+        self.assertEqual(worker.take(10.05, 10)[1]["temperature_overwritten"], 1)
+
+    def test_unexpected_temperature_thread_failure_reaches_consumer(self):
+        failure = TypeError("broken reader")
+        worker = TemperatureWorker(Mock(side_effect=failure))
+        self.addCleanup(worker.close)
+        with self.assertLogs("blackbox.hardware", level="ERROR"):
+            worker.thread.start()
+            worker.thread.join(timeout=1)
+        self.assertFalse(worker.thread.is_alive())
+        with self.assertRaisesRegex(RuntimeError, "温度采集线程") as raised:
+            worker.take(1, 0)
+        self.assertIs(raised.exception.__cause__, failure)
 
     def test_temperature_worker_does_not_block_other_channels(self):
         entered, release = Event(), Event()
@@ -135,6 +180,15 @@ class GPIOTest(unittest.TestCase):
         self.assertTrue(all(value == Value.INACTIVE for value in
                             api.request_lines.return_value.set_values.call_args.args[0].values()))
 
+    def test_wrong_gpio_label_fails_before_requesting_lines(self):
+        api = Mock()
+        api.Chip.return_value.__enter__ = Mock(return_value=SimpleNamespace(
+            get_info=lambda: SimpleNamespace(label="different-chip")))
+        api.Chip.return_value.__exit__ = Mock(return_value=False)
+        with self.assertRaisesRegex(ValueError, "芯片标签"):
+            GPIO(HardwareConfig(), api)
+        api.request_lines.assert_not_called()
+
     def test_initialization_failure_releases_gpio_and_bus(self):
         bus = Mock()
         with (patch.dict("sys.modules", {"gpiod": Mock(), "smbus2": SimpleNamespace(SMBus=lambda _: bus)}),
@@ -145,8 +199,69 @@ class GPIOTest(unittest.TestCase):
             gpio.return_value.close.assert_called_once()
             bus.close.assert_called_once()
 
+    def test_missing_ambiguous_or_unreadable_temperature_device_fails_initialization(self):
+        for candidates, exists in (([], False), ([Path("28-a"), Path("28-b")], True), ([Path("28-a")], False)):
+            with (self.subTest(candidates=candidates, exists=exists),
+                  patch.dict("sys.modules", {"gpiod": Mock(), "smbus2": SimpleNamespace(SMBus=Mock())}),
+                  patch("blackbox.hardware.GPIO") as gpio, patch("blackbox.hardware.MPU6050"),
+                  patch("blackbox.hardware.Path.glob", return_value=iter(candidates)),
+                  patch("blackbox.hardware.Path.is_file", return_value=exists),
+                  patch("blackbox.hardware.TemperatureWorker") as temperature,
+                  self.assertRaisesRegex(ValueError, "唯一 DS18B20")):
+                with Hardware(HardwareConfig()):
+                    self.fail("必要设备未确认，不能完成初始化")
+            gpio.return_value.close.assert_called_once()
+            temperature.assert_not_called()
+
+    def test_initialized_hardware_stops_workers_before_releasing_devices(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory)
+            (path / "w1_slave").write_text("90 01 4b 46 7f ff 10 10 00 : crc=00 YES\nt=25000\n", encoding="ascii")
+            bus, gpio, imu = Mock(), Mock(), Mock()
+            gpio.read.return_value = (False, True)
+            imu.read.return_value = (0, 0, 1)
+            with (patch.dict("sys.modules", {"gpiod": Mock(), "smbus2": SimpleNamespace(SMBus=lambda _: bus)}),
+                  patch("blackbox.hardware.GPIO", return_value=gpio),
+                  patch("blackbox.hardware.MPU6050", return_value=imu)):
+                with Hardware(HardwareConfig(w1_device=str(path))) as hardware:
+                    self.assertEqual(hardware.metadata["w1_device"], str(path))
+                    self.assertEqual(hardware.input.read()[:3], ((0, 0, 1), False, True))
+                    self.assertTrue(hardware.input.temperature.thread.is_alive())
+
+                    def close_bus():
+                        self.assertFalse(hardware.output.thread.is_alive())
+                        self.assertFalse(hardware.input.temperature.thread.is_alive())
+
+                    bus.close.side_effect = close_bus
+                    gpio.close.side_effect = lambda: bus.close.assert_called_once()
+                bus.close.assert_called_once()
+                gpio.close.assert_called_once()
+                self.assertEqual(gpio.write.call_args.args, (False, False, False, False))
+
 
 class OutputTest(unittest.TestCase):
+    def test_background_output_failure_is_reported_on_next_command(self):
+        now, fail_next = [10.0], [False]
+        failure = OSError("background GPIO write failed")
+
+        def write(*value):
+            if fail_next[0]:
+                fail_next[0] = False
+                raise failure
+
+        output = HardwareOutput(write, clock=lambda: now[0])
+        self.addCleanup(output.close)
+        output.set("RED_FLASH")
+        with self.assertLogs("blackbox.outputs", level="ERROR"):
+            with output.condition:
+                now[0], fail_next[0] = 10.3, True
+                output.condition.notify()
+            output.thread.join(timeout=1)
+        self.assertFalse(output.thread.is_alive())
+        with self.assertRaisesRegex(RuntimeError, "声光输出失败") as raised:
+            output.set("OFF")
+        self.assertIs(raised.exception.__cause__, failure)
+
     def test_flash_burst_expiry_extension_and_shutdown_without_sampling(self):
         values = []
         output = HardwareOutput(lambda *value: values.append((monotonic(), value)))
