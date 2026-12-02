@@ -31,10 +31,13 @@ class HardwareOutput:
             if self.closed:
                 raise RuntimeError("声光输出已关闭")
             now = self.clock()
+            deadline = deadline if deadline is not None and deadline > now else None
+            if self.last is not None and (led, deadline) == (self.led, self.deadline):
+                return
             if self.led != led:
                 self.phase_start = now
             self.led = led
-            self.deadline = deadline if deadline is not None and deadline > now else None
+            self.deadline = deadline
             # 正常结束立即关声，不等待定时线程下一次调度。
             self.apply(now)
             self.condition.notify()
@@ -45,6 +48,7 @@ class HardwareOutput:
         buzzing = self.deadline is not None and now < self.deadline and on
         state = (*color, buzzing)
         if state != self.last:
+            self.last = None
             self.write(*state)
             self.last = state
 
@@ -55,7 +59,7 @@ class HardwareOutput:
                     now = self.clock()
                     self.apply(now)
                     blinking = self.led == "RED_FLASH" or self.deadline is not None and now < self.deadline
-                    timeout = 0.02 if blinking else None
+                    timeout = 0.25 - (now - self.phase_start) % 0.25 if blinking else None
                     if self.deadline is not None and now < self.deadline:
                         timeout = min(timeout, self.deadline - now)
                     self.condition.wait(timeout)

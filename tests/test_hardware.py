@@ -240,6 +240,17 @@ class GPIOTest(unittest.TestCase):
 
 
 class OutputTest(unittest.TestCase):
+    def test_steady_light_does_not_notify_worker_for_identical_commands(self):
+        output = HardwareOutput(lambda *pins: None)
+        self.addCleanup(output.close)
+        output.set("GREEN")
+        with patch.object(output.condition, "notify", wraps=output.condition.notify) as notify:
+            for _ in range(100):
+                output.set("GREEN")
+            notify.assert_not_called()
+            output.set("OFF")
+            notify.assert_called_once()
+
     def test_background_output_failure_is_reported_on_next_command(self):
         now, fail_next = [10.0], [False]
         failure = OSError("background GPIO write failed")
