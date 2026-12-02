@@ -14,7 +14,7 @@ from threading import Event, Lock, Thread
 from time import monotonic
 
 from .engine import FrameUpdate, Settings
-from .evidence import EVENT_INSERT, SAMPLE_INSERT, SCHEMA, make_archive, render_report, timeline_figure, write_csvs
+from .evidence import EVENT_INSERT, SAMPLE_INSERT, SCHEMA, make_archive, render_report, timeline_figure
 
 
 LOG = logging.getLogger(__name__)
@@ -146,11 +146,11 @@ def archive_trip(path):
             trip_id, name, source, baseline = (metadata[key] for key in ("id", "name", "source", "baseline_c"))
             settings = settings_from_trip(metadata)
             report = render_report(snapshot, trip_id, name, source, settings, include_actors=True)
-            write_csvs(snapshot, out)
             figure = timeline_figure(snapshot, trip_id[:11], source, settings, baseline)
             figure.savefig(out / "timeline.png", dpi=150)
-        (out / "report.md").write_text(report, encoding="utf-8")
-        make_archive(out).replace(path.parent / "evidence.zip")
+            (out / "report.md").write_text(report, encoding="utf-8")
+            archive = make_archive(out, csv_db=snapshot)
+        archive.replace(path.parent / "evidence.zip")
 
 
 @dataclass(frozen=True)

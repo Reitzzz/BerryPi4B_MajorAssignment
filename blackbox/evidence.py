@@ -2,6 +2,7 @@ from collections import Counter
 from dataclasses import asdict
 from datetime import datetime, timezone
 import csv
+from io import TextIOWrapper
 import json
 import sqlite3
 from uuid import uuid4
@@ -46,20 +47,23 @@ def write_replay(db, name, source, monitor, samples):
     return trip_id
 
 
-def write_csvs(db, out):
-    for table, fields, filename, order in (
-        ("samples", RAW_FIELDS, "samples.csv", "t_ms"),
-        ("events", EVENT_FIELDS, "events.csv", "id"),
-    ):
-        with (out / filename).open("w", encoding="utf-8-sig", newline="") as stream:
-            writer = csv.writer(stream)
-            writer.writerow(fields)
-            writer.writerows(db.execute(f"SELECT {', '.join(fields)} FROM {table} ORDER BY {order}"))
+def csv_tables(db):
+    yield "samples", RAW_FIELDS, "t_ms"
+    yield "events", EVENT_FIELDS, "id"
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='diagnostics' AND type='table'").fetchone():
-        with (out / "diagnostics.csv").open("w", encoding="utf-8-sig", newline="") as stream:
-            writer = csv.writer(stream)
-            writer.writerow(("t_ms", "detail_json"))
-            writer.writerows(db.execute("SELECT t_ms, detail_json FROM diagnostics ORDER BY t_ms"))
+        yield "diagnostics", ("t_ms", "detail_json"), "t_ms"
+
+
+def write_table(db, table, fields, order, stream):
+    writer = csv.writer(stream)
+    writer.writerow(fields)
+    writer.writerows(db.execute(f"SELECT {', '.join(fields)} FROM {table} ORDER BY {order}"))
+
+
+def write_csvs(db, out):
+    for table, fields, order in csv_tables(db):
+        with (out / f"{table}.csv").open("w", encoding="utf-8-sig", newline="") as stream:
+            write_table(db, table, fields, order, stream)
 
 
 def reading(value, unit):
@@ -163,11 +167,18 @@ def timeline_figure(db, chart_label, input_type, settings, baseline):
     return fig
 
 
-def make_archive(out):
+def make_archive(out, *, csv_db=None):
     archive = out / "evidence.zip"
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
-        for filename in ("trip.sqlite", "samples.csv", "events.csv", "timeline.png", "report.md"):
+        for filename in ("trip.sqlite", "timeline.png", "report.md"):
             bundle.write(out / filename, arcname=filename)
-        if (out / "diagnostics.csv").is_file():
-            bundle.write(out / "diagnostics.csv", arcname="diagnostics.csv")
+        if csv_db is None:
+            for name in ("samples.csv", "events.csv", "diagnostics.csv"):
+                if name != "diagnostics.csv" or (out / name).is_file():
+                    bundle.write(out / name, arcname=name)
+        else:
+            for table, fields, order in csv_tables(csv_db):
+                with bundle.open(f"{table}.csv", "w", force_zip64=True) as member:
+                    with TextIOWrapper(member, encoding="utf-8-sig", newline="") as stream:
+                        write_table(csv_db, table, fields, order, stream)
     return archive
