@@ -67,6 +67,24 @@ def history_revision(path):
     return tuple(revision)
 
 
+def load_trip_metadata(path):
+    trip_id = path.parent.name
+    with closing(open_readonly(path)) as db:
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version not in (0, 1):
+            raise ValueError(f"不支持的行程数据库版本 {version}")
+        row = read_trip(db)
+        if row is None:
+            raise ValueError("缺少行程元数据")
+        trip = dict(row)
+        if trip.get("id") != trip_id or not isinstance(trip.get("name"), str):
+            raise ValueError("行程编号或名称无效")
+    failure = path.with_suffix(".error")
+    if failure.is_file() and trip.get("status") == "RUNNING":
+        trip.update(status="INTERRUPTED", error=failure.read_text(encoding="utf-8"))
+    return trip
+
+
 def list_trips(data_dir, cache=None):
     trips = []
     for path in (data_dir / "trips").glob("TR-*/trip.sqlite"):
@@ -80,19 +98,7 @@ def list_trips(data_dir, cache=None):
                 if cached is not None and cached[0] == revision:
                     trips.append(cached[1])
                     continue
-            with closing(open_readonly(path)) as db:
-                version = db.execute("PRAGMA user_version").fetchone()[0]
-                if version not in (0, 1):
-                    raise ValueError(f"不支持的行程数据库版本 {version}")
-                row = read_trip(db)
-                if row is None:
-                    raise ValueError("缺少行程元数据")
-                trip = dict(row)
-                if trip.get("id") != trip_id or not isinstance(trip.get("name"), str):
-                    raise ValueError("行程编号或名称无效")
-            failure = path.with_suffix(".error")
-            if failure.is_file() and trip.get("status") == "RUNNING":
-                trip.update(status="INTERRUPTED", error=failure.read_text(encoding="utf-8"))
+            trip = load_trip_metadata(path)
             if cache is not None and trip.get("status") != "RUNNING":
                 cache[path] = revision, trip
         except (OSError, ValueError, sqlite3.Error) as error:

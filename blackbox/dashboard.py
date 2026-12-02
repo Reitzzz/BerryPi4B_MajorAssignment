@@ -8,12 +8,17 @@ from threading import Lock
 from uuid import uuid4
 
 import streamlit as st
+from starlette.responses import FileResponse, Response
+from starlette.routing import Route
+from streamlit.starlette import App
 
 from blackbox.accounts import Accounts, ROLES, SESSION_SECONDS
 from blackbox.control import request, socket_path
 from blackbox.engine import Settings
 from blackbox.evidence import PlotEnvelope
-from blackbox.storage import history_revision, list_trips, open_readonly, scenario_from_trip, settings_from_trip, trip_path
+from blackbox.storage import (
+    TRIP_ID, history_revision, list_trips, load_trip_metadata, open_readonly, scenario_from_trip, settings_from_trip, trip_path,
+)
 
 
 COOKIE = "berrypi_blackbox_session"
@@ -49,6 +54,32 @@ def history_cache(data_dir):
 def history_event_counts(path, revision):
     with closing(open_readonly(path)) as db:
         return db.execute("SELECT kind, COUNT(*) AS count FROM events GROUP BY kind ORDER BY kind").fetchall()
+
+
+def configured_data_dir():
+    return Path(os.environ.get("BLACKBOX_DATA_DIR", "data")).resolve()
+
+
+def download_evidence(request):
+    data_dir = configured_data_dir()
+    token = request.cookies.get(COOKIE)
+    if Accounts.load(data_dir).identify(token) is None:
+        return Response(status_code=401, headers={"Cache-Control": "no-store"})
+    trip_id = request.path_params["trip_id"]
+    if not TRIP_ID.fullmatch(trip_id):
+        return Response(status_code=404)
+    path = trip_path(data_dir, trip_id)
+    archive = path.parent / "evidence.zip"
+    if not archive.is_file():
+        return Response(status_code=404)
+    try:
+        trip = load_trip_metadata(path)
+    except (OSError, ValueError, sqlite3.Error):
+        return Response(status_code=404)
+    if trip.get("status") not in ("COMPLETED", None):
+        return Response(status_code=404)
+    return FileResponse(archive, filename=f"{trip_id}.zip", media_type="application/zip",
+                        headers={"Cache-Control": "private, no-store"})
 
 
 def write_session_cookie(token):
@@ -268,7 +299,7 @@ def show_history(data_dir, token, actor, trips):
         st.text(" · ".join(f"{row['kind']} × {row['count']}" for row in events))
     archive = path.parent / "evidence.zip"
     if trip.get("status") in ("COMPLETED", None) and archive.is_file():
-        st.download_button("下载证据包", data=archive.read_bytes, file_name=f"{selected}.zip", mime="application/zip")
+        st.link_button("下载证据包", f"./evidence/{selected}.zip")
     elif trip.get("status") == "COMPLETED":
         st.caption("证据包尚未就绪。")
         if actor == "shipper" and st.button("重试归档"):
@@ -325,7 +356,7 @@ def main():
         </style>
     """)
     st.title("运输黑匣子")
-    data_dir = Path(os.environ.get("BLACKBOX_DATA_DIR", "data")).resolve()
+    data_dir = configured_data_dir()
     try:
         accounts = load_accounts(data_dir)
     except (OSError, ValueError, KeyError, TypeError):
@@ -347,3 +378,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+else:
+    app = App(Path(__file__).resolve(), routes=[Route("/evidence/{trip_id}.zip", download_evidence)])
