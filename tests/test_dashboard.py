@@ -1,5 +1,9 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import os
+import sqlite3
+from contextlib import closing
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
@@ -11,6 +15,29 @@ from blackbox.storage import TripWriter, own_data_dir, trip_path
 
 
 class DashboardHistoryTest(unittest.TestCase):
+    def test_full_script_reruns_share_history_queries_across_sessions(self):
+        from blackbox.evidence import SCHEMA
+
+        with TemporaryDirectory() as directory:
+            trip_id = f"TR-{uuid4().hex}"
+            path = trip_path(Path(directory), trip_id)
+            path.parent.mkdir(parents=True)
+            with closing(sqlite3.connect(path)) as db, db:
+                db.executescript(SCHEMA)
+                db.execute("INSERT INTO trip(id,name) VALUES(?,?)", (trip_id, "离线"))
+            entry = str(Path(__file__).resolve().parents[1] / "blackbox/dashboard.py")
+            sessions = [AppTest.from_file(entry) for _ in range(2)]
+            actor = SimpleNamespace(identify=lambda token: "visitor")
+            with (patch.dict(os.environ, BLACKBOX_DATA_DIR=directory),
+                  patch("blackbox.accounts.Accounts.load", return_value=actor),
+                  patch("sqlite3.connect", wraps=sqlite3.connect) as opens):
+                for index, session in enumerate([*sessions, *sessions]):
+                    session.run()
+                    self.assertFalse(session.exception)
+                    self.assertEqual(session.selectbox[-1].value, trip_id)
+                    self.assertEqual(opens.call_count, 2 if index == 0 else 0)
+                    opens.reset_mock()
+
     @patch("blackbox.dashboard.request", return_value={"ok": True, "mode": "simulator", "lid_closed": True})
     def test_unreadable_history_keeps_start_and_live_controls_available(self, request):
         with TemporaryDirectory(prefix="bb-view-") as directory:

@@ -1,6 +1,5 @@
 from contextlib import closing
 from datetime import datetime, timezone
-from functools import lru_cache
 import os
 from pathlib import Path
 import sqlite3
@@ -17,7 +16,7 @@ from blackbox.control import request, socket_path
 from blackbox.engine import Settings
 from blackbox.evidence import PlotEnvelope
 from blackbox.storage import (
-    TRIP_ID, history_revision, list_trips, load_trip_metadata, open_readonly, scenario_from_trip, settings_from_trip, trip_path,
+    TRIP_ID, history_event_counts, history_revision, list_trips, load_trip_metadata, open_readonly, scenario_from_trip, settings_from_trip, trip_path,
 )
 
 
@@ -48,12 +47,6 @@ def load_accounts(data_dir):
 @st.cache_resource
 def history_cache(data_dir):
     return Lock(), {}
-
-
-@lru_cache(maxsize=256)
-def history_event_counts(path, revision):
-    with closing(open_readonly(path)) as db:
-        return db.execute("SELECT kind, COUNT(*) AS count FROM events GROUP BY kind ORDER BY kind").fetchall()
 
 
 def configured_data_dir():
