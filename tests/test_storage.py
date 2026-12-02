@@ -64,6 +64,26 @@ class TripStorageTest(unittest.TestCase):
         trips = list_trips(self.data_dir)
         self.assertEqual([trip["replayed_utc"] for trip in trips], ["2026-11-23T12:00:00+00:00", None])
 
+    def test_finished_history_reuses_reads_and_detects_changes(self):
+        trip_id, path = self.new_path()
+        writer = TripWriter(path, trip_id, Settings(), "manual")
+        writer.ready.result(timeout=5)
+        writer.finish(False)
+        writer.thread.join(timeout=5)
+        cache = {}
+        with patch("blackbox.storage.open_readonly", wraps=open_readonly) as opening:
+            self.assertEqual(list_trips(self.data_dir, cache)[0]["status"], "INTERRUPTED")
+            list_trips(self.data_dir, cache)
+            opening.reset_mock()
+            list_trips(self.data_dir, cache)
+            opening.assert_not_called()
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("UPDATE trip SET name='新名称'")
+            self.assertEqual(list_trips(self.data_dir, cache)[0]["name"], "新名称")
+        path.unlink()
+        self.assertEqual(list_trips(self.data_dir, cache), [])
+        self.assertFalse(cache)
+
     def test_mode_is_stored_independently_of_name(self):
         trip_id, path = self.new_path()
         with own_data_dir(self.data_dir), patch("blackbox.storage.scenario_name", return_value="任意展示文案"):

@@ -55,13 +55,31 @@ def read_trip(db):
     return db.execute("SELECT * FROM trip").fetchone()
 
 
-def list_trips(data_dir):
+def history_revision(path):
+    revision = []
+    for file in (path, path.with_name(path.name + "-wal"), path.with_suffix(".error")):
+        try:
+            stat = file.stat()
+        except FileNotFoundError:
+            revision.append(None)
+        else:
+            revision.append((stat.st_ino, stat.st_size, stat.st_mtime_ns))
+    return tuple(revision)
+
+
+def list_trips(data_dir, cache=None):
     trips = []
     for path in (data_dir / "trips").glob("TR-*/trip.sqlite"):
         trip_id = path.parent.name
         if not TRIP_ID.fullmatch(trip_id):
             continue
         try:
+            if cache is not None:
+                revision = history_revision(path)
+                cached = cache.get(path)
+                if cached is not None and cached[0] == revision:
+                    trips.append(cached[1])
+                    continue
             with closing(open_readonly(path)) as db:
                 version = db.execute("PRAGMA user_version").fetchone()[0]
                 if version not in (0, 1):
@@ -75,9 +93,16 @@ def list_trips(data_dir):
             failure = path.with_suffix(".error")
             if failure.is_file() and trip.get("status") == "RUNNING":
                 trip.update(status="INTERRUPTED", error=failure.read_text(encoding="utf-8"))
+            if cache is not None and trip.get("status") != "RUNNING":
+                cache[path] = revision, trip
         except (OSError, ValueError, sqlite3.Error) as error:
             trip = {"id": trip_id, "name": "行程数据库", "status": "UNREADABLE", "error": str(error)}
         trips.append(trip)
+    if cache is not None:
+        present = {trip["id"] for trip in trips}
+        for path in list(cache):
+            if path.parent.name not in present:
+                del cache[path]
     return sorted(trips, key=lambda row: row.get("started_utc") or row.get("replayed_utc") or "", reverse=True)
 
 

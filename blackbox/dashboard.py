@@ -1,8 +1,10 @@
 from contextlib import closing
 from datetime import datetime, timezone
+from functools import lru_cache
 import os
 from pathlib import Path
 import sqlite3
+from threading import Lock
 from uuid import uuid4
 
 import streamlit as st
@@ -10,7 +12,7 @@ import streamlit as st
 from blackbox.accounts import Accounts, ROLES, SESSION_SECONDS
 from blackbox.control import request, socket_path
 from blackbox.engine import Settings
-from blackbox.storage import list_trips, open_readonly, scenario_from_trip, settings_from_trip, trip_path
+from blackbox.storage import history_revision, list_trips, open_readonly, scenario_from_trip, settings_from_trip, trip_path
 
 
 COOKIE = "berrypi_blackbox_session"
@@ -35,6 +37,17 @@ LED_NAMES = {"OFF": "熄灭", "GREEN": "绿灯", "BLUE": "蓝灯", "YELLOW": "�
 @st.cache_resource
 def load_accounts(data_dir):
     return Accounts.load(data_dir)
+
+
+@st.cache_resource
+def history_cache(data_dir):
+    return Lock(), {}
+
+
+@lru_cache(maxsize=256)
+def history_event_counts(path, revision):
+    with closing(open_readonly(path)) as db:
+        return db.execute("SELECT kind, COUNT(*) AS count FROM events GROUP BY kind ORDER BY kind").fetchall()
 
 
 def write_session_cookie(token):
@@ -233,8 +246,7 @@ def show_history(data_dir, token, actor, trips):
         if trip.get("last_commit_utc"):
             st.caption(f"最后成功提交于 {trip['last_commit_utc']}")
     try:
-        with closing(open_readonly(path)) as db:
-            events = db.execute("SELECT kind, COUNT(*) AS count FROM events GROUP BY kind ORDER BY kind").fetchall()
+        events = history_event_counts(path, history_revision(path))
     except (OSError, sqlite3.Error) as error:
         st.error(f"无法读取这趟行程的事件：{error}")
         return
@@ -255,7 +267,9 @@ def status_view(data_dir, accounts, token):
     if actor is None:
         st.rerun()
     try:
-        trips = list_trips(data_dir)
+        guard, cache = history_cache(data_dir)
+        with guard:
+            trips = list_trips(data_dir, cache)
         pending = st.session_state.get("starting_trip")
         if pending is not None and any(
             trip["id"] == pending[1] and trip.get("status") in ("RUNNING", "COMPLETED", "INTERRUPTED")
