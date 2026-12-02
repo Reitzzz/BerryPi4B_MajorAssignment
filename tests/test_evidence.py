@@ -2,7 +2,8 @@ from contextlib import closing
 import sqlite3
 import unittest
 
-from blackbox.engine import Frame, Settings, evaluate
+from blackbox.engine import Frame, Settings, TripMonitor, evaluate
+from blackbox.inputs import DEMO_SCENARIO
 from blackbox.evidence import timeline_series, verify_replay, write_replay
 
 
@@ -32,6 +33,25 @@ class ReplayTest(unittest.TestCase):
             db.execute("UPDATE events SET peak_g=1")
             with self.assertRaisesRegex(ValueError, "事件"):
                 verify_replay(db, iter(frames), settings)
+
+
+class LiveEventsTest(unittest.TestCase):
+    def test_live_deltas_reconstruct_offline_history_including_peak_and_parents(self):
+        settings = Settings()
+        frames = list(DEMO_SCENARIO.frames())
+        frames += [Frame(25_000, (2, 0, 0)), Frame(25_020, (4, 0, 0))]
+        history, samples = evaluate(frames, settings)
+        live = TripMonitor(settings, retain_events=False)
+        persisted = {}
+        for frame, expected in zip(frames, samples, strict=True):
+            update = live.feed_update(frame)
+            self.assertEqual(update.sample, expected)
+            for event in (*update.new_events, *update.updated_events):
+                persisted[event["id"]] = event
+            self.assertFalse(live.events)
+        self.assertEqual(list(persisted.values()), history.events)
+        self.assertTrue(any(e["parent2"] for e in history.events))
+        self.assertEqual(history.events[-1]["peak_g"], 4)
 
 
 class TimelineTest(unittest.TestCase):

@@ -76,8 +76,10 @@ class FrameUpdate:
 
 
 class TripMonitor:
-    def __init__(self, cfg):
+    def __init__(self, cfg, *, retain_events=True):
         self.cfg = cfg
+        self.retain_events = retain_events
+        self.event_count = 0
         self.events = []
         self.recent = {}
         self.risk = 0
@@ -96,7 +98,8 @@ class TripMonitor:
         self.baseline = None
 
     def add_event(self, t, kind, level, detail, p1=None, p2=None):
-        event = dict(id=len(self.events) + 1, t_ms=t, kind=kind, level=level,
+        self.event_count += 1
+        event = dict(id=self.event_count, t_ms=t, kind=kind, level=level,
                      detail=detail, parent1=p1, parent2=p2, peak_g=None, peak_ms=None)
         self.events.append(event)
         if level == "HIGH":
@@ -283,6 +286,8 @@ class TripMonitor:
                   f.button_pressed, f.grant_actor, a, angle, delta, phase, led, int(deadline is not None))
         # 后续峰值会原地修改引擎的事件。交付给写入端的记录保留本帧的值。
         new_events = tuple(event.copy() for event in self.events[first_new_event:])
+        if not self.retain_events:
+            self.events.clear()
         updated_events = ()
         if previous_shock is not None and previous_shock["peak_ms"] == f.t_ms:
             updated_events = (previous_shock.copy(),)

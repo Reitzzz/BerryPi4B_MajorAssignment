@@ -126,7 +126,7 @@ class Collector:
         if self.preflight.value is not False or self.preflight.candidate is not False:
             raise Rejected("箱盖尚未确认闭合")
         self.active = ActiveTrip(
-            command, TripMonitor(command.settings),
+            command, TripMonitor(command.settings, retain_events=False),
             TripWriter(path, command.trip_id, command.settings, command.scenario,
                        hardware_config=self.hardware.metadata if self.hardware is not None else None), now, [reply]
         )
