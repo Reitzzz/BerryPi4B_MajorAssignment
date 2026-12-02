@@ -3,7 +3,8 @@ import json
 from pathlib import Path
 import socket
 from tempfile import TemporaryDirectory
-from threading import Thread
+from concurrent.futures import Future
+from threading import Event, Thread
 from time import monotonic, sleep
 import unittest
 from unittest.mock import patch
@@ -12,7 +13,7 @@ from zipfile import ZipFile
 
 from blackbox.accounts import Accounts, ROLES, create_accounts
 from blackbox.collector import Collector
-from blackbox.control import REQUEST_LIMIT, ControlHandler, request, unix_server
+from blackbox.control import Command, REQUEST_LIMIT, ControlHandler, request, unix_server
 from blackbox.engine import evaluate
 from blackbox.inputs import read_frames
 from blackbox.storage import open_readonly, read_trip, settings_from_trip, trip_path
@@ -163,6 +164,37 @@ class CollectorTest(unittest.TestCase):
             result = self.command("shipper", "set_lid", trip_id=None, open=False)
         self.assertFalse(result["ok"])
         self.assertTrue(result["outcome_unknown"])
+
+    def test_retry_leaves_status_responsive_and_joins_duplicate_request(self):
+        trip_id = f"TR-{uuid4().hex}"
+        self.assertTrue(self.command("shipper", "set_lid", trip_id=None, open=False)["ok"])
+        self.assertTrue(self.start(trip_id)["ok"])
+        self.assertTrue(self.command("shipper", "end", trip_id=trip_id)["archive_ready"])
+        archive = trip_path(self.data_dir, trip_id).parent / "evidence.zip"
+        archive.unlink()
+        entered, release = Event(), Event()
+
+        def blocked_archive(path):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("重试未释放")
+            from blackbox.storage import archive_trip
+            archive_trip(path)
+
+        with patch("blackbox.collector.archive_trip", side_effect=blocked_archive) as worker:
+            replies = [Future(), Future()]
+            try:
+                for reply in replies:
+                    self.collector.commands.put((Command("end", "shipper", trip_id), reply))
+                self.assertTrue(entered.wait(2))
+                self.assertTrue(self.command("visitor", "status")["ok"])
+                self.assertFalse(any(reply.done() for reply in replies))
+            finally:
+                release.set()
+            for reply in replies:
+                self.assertTrue(reply.result(timeout=5)["archive_ready"])
+            worker.assert_called_once()
+        self.assertTrue(archive.is_file())
 
     def test_archive_retry_preserves_completed_trip(self):
         trip_id = f"TR-{uuid4().hex}"

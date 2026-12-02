@@ -129,6 +129,9 @@ def recover_interrupted(data_dir):
                            (trip.get("error") or "采集进程在完成行程前停止",))
 
 
+_plot_lock = Lock()
+
+
 def archive_trip(path):
     with TemporaryDirectory(prefix=".evidence-", dir=path.parent) as tmp:
         out = Path(tmp)
@@ -146,8 +149,9 @@ def archive_trip(path):
             trip_id, name, source, baseline = (metadata[key] for key in ("id", "name", "source", "baseline_c"))
             settings = settings_from_trip(metadata)
             report = render_report(snapshot, trip_id, name, source, settings, include_actors=True)
-            figure = timeline_figure(snapshot, trip_id[:11], source, settings, baseline)
-            figure.savefig(out / "timeline.png", dpi=150)
+            with _plot_lock:
+                figure = timeline_figure(snapshot, trip_id[:11], source, settings, baseline)
+                figure.savefig(out / "timeline.png", dpi=150)
             (out / "report.md").write_text(report, encoding="utf-8")
             archive = make_archive(out, csv_db=snapshot)
         archive.replace(path.parent / "evidence.zip")

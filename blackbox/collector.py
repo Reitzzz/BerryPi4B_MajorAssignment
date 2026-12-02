@@ -1,5 +1,5 @@
 import argparse
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing, ExitStack
 from dataclasses import dataclass, field
 import logging
@@ -88,6 +88,8 @@ class Collector:
         self.preflight = DebouncedSwitch()
         self.pending_lid = None
         self.active = None
+        self.archive_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="archive-retry")
+        self.archive_retries = {}
         self.hardware = hardware
         self.mode = "hardware" if hardware is not None else "simulator"
         self.output = hardware.output if hardware is not None else SimulatedOutput()
@@ -144,6 +146,9 @@ class Collector:
             self.active.writer.finish(True)
             self.active.end_replies.append(reply)
             return
+        if command.trip_id in self.archive_retries:
+            self.archive_retries[command.trip_id][1].append(reply)
+            return
         path = trip_path(self.data_dir, command.trip_id)
         if path.exists():
             with closing(open_readonly(path)) as db:
@@ -153,11 +158,27 @@ class Collector:
             if completed and not archive.is_file():
                 if self.active is not None:
                     raise Rejected("请在当前行程结束后重试归档")
-                archive_trip(path)
+                job = self.archive_executor.submit(archive_trip, path)
+                self.archive_retries[command.trip_id] = job, [reply]
+                return
             reply.set_result({"ok": completed, "status": trip["status"],
                               "archive_ready": completed and archive.is_file()})
             return
         raise Rejected("未找到该行程")
+
+    def finish_archive_retries(self):
+        for trip_id, (job, replies) in list(self.archive_retries.items()):
+            if not job.done():
+                continue
+            try:
+                job.result()
+                result = {"ok": True, "status": "COMPLETED", "archive_ready": True}
+            except Exception as error:
+                LOG.error("行程 %s 归档重试失败：%s", trip_id, error)
+                result = {"ok": False, "message": str(error)}
+            for reply in replies:
+                reply.set_result(result)
+            del self.archive_retries[trip_id]
 
     def handle_command(self, command, reply, now):
         if command.action == "status":
@@ -194,6 +215,8 @@ class Collector:
         return None
 
     def tick(self, now=None):
+        if self.archive_retries:
+            self.finish_archive_retries()
         reading = self.hardware.input.read() if self.hardware is not None else None
         now = monotonic() if now is None else now
         lid = reading[1] if reading is not None else self.lid_open
@@ -321,11 +344,15 @@ class Collector:
                 LOG.exception("关闭输出失败，继续保存中断记录")
             if self.pending_lid is not None:
                 self.pending_lid.set_result({"ok": False, "message": STOPPED_MESSAGE})
-            if self.active is not None:
-                writer = self.active.writer
-                writer.finish(False, failure)
-                writer.thread.join()
-                self.check_writer(self.active, update_output=False)
+            try:
+                if self.active is not None:
+                    writer = self.active.writer
+                    writer.finish(False, failure)
+                    writer.thread.join()
+                    self.check_writer(self.active, update_output=False)
+            finally:
+                self.archive_executor.shutdown(wait=True)
+                self.finish_archive_retries()
 
 
 def main():
