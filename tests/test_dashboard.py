@@ -52,6 +52,25 @@ status_view(Path({str(data_dir)!r}), SimpleNamespace(identify=lambda _: "shipper
             self.assertFalse(app.error)
 
 
+class LiveCurvesTest(unittest.TestCase):
+    def test_extrema_window_and_sparse_temperature(self):
+        from contextlib import closing
+        import sqlite3
+        from blackbox.dashboard import live_curves
+
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("CREATE TABLE samples(t_ms INTEGER PRIMARY KEY, total_g, tilt_deg, temp_c)")
+            db.executemany("INSERT INTO samples VALUES (?, ?, ?, ?)",
+                           ((t, 9 if t == 1001 else 1, None, 22 if t == 31_000 else None)
+                            for t in range(0, 31_001, 1)))
+            accel, tilt, temp = live_curves(db, 31_000)
+        self.assertEqual((accel[0][0], accel[-1][0]), (1000, 31_000))
+        self.assertIn((1001, 9), accel)
+        self.assertLess(len(accel), 610)
+        self.assertEqual(tilt, [])
+        self.assertEqual(temp, [(31_000, 22)])
+
+
 class DashboardStartTest(unittest.TestCase):
     def setUp(self):
         endpoint = patch("blackbox.dashboard.request")

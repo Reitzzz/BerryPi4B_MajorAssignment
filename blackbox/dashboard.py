@@ -12,6 +12,7 @@ import streamlit as st
 from blackbox.accounts import Accounts, ROLES, SESSION_SECONDS
 from blackbox.control import request, socket_path
 from blackbox.engine import Settings
+from blackbox.evidence import PlotEnvelope
 from blackbox.storage import history_revision, list_trips, open_readonly, scenario_from_trip, settings_from_trip, trip_path
 
 
@@ -158,6 +159,22 @@ def live_controls(data_dir, token, actor, trip, sample):
         send(data_dir, token, "grant", trip_id=trip_id)
 
 
+def live_curves(db, latest):
+    start = latest - 30_000
+    envelopes = [PlotEnvelope() for _ in range(3)]
+    rows = db.execute("""
+        SELECT t_ms, total_g, tilt_deg, temp_c FROM samples WHERE t_ms >= ? ORDER BY t_ms
+    """, (start,))
+    for t, accel, tilt, temp in rows:
+        bucket = (t - start) // 200
+        for envelope, value in zip(envelopes, (accel, tilt, temp)):
+            if value is not None:
+                envelope.add(bucket, t, value)
+    for envelope in envelopes:
+        envelope.flush()
+    return [envelope.points for envelope in envelopes]
+
+
 def show_active(data_dir, token, actor, trip):
     path = trip_path(data_dir, trip["id"])
     curves = st.session_state.get("show_curves", False)
@@ -169,10 +186,7 @@ def show_active(data_dir, token, actor, trip):
             SELECT t_ms, temp_c FROM samples WHERE temp_c IS NOT NULL ORDER BY t_ms DESC LIMIT 1
         """).fetchone()
         events = db.execute("SELECT id, t_ms, kind, detail FROM events ORDER BY id DESC LIMIT 20").fetchall()
-        chart = db.execute("""
-            SELECT t_ms, total_g, tilt_deg, temp_c FROM samples
-            WHERE t_ms >= ? ORDER BY t_ms
-        """, (sample["t_ms"] - 30_000,)).fetchall() if curves and sample is not None else []
+        chart = live_curves(db, sample["t_ms"]) if curves and sample is not None else []
 
     settings = settings_from_trip(metadata)
     with st.container(border=True):
@@ -211,8 +225,8 @@ def show_active(data_dir, token, actor, trip):
                       for row in events], hide_index=True, width="stretch", height=155)
     if st.toggle("显示最近 30 秒曲线", key="show_curves"):
         if chart:
-            for position, name in enumerate(("合加速度（g）", "倾角（°）", "箱温（°C）"), start=1):
-                points = [{"秒": row[0] / 1000, name: row[position]} for row in chart if row[position] is not None]
+            for series, name in zip(chart, ("合加速度（g）", "倾角（°）", "箱温（°C）")):
+                points = [{"秒": t / 1000, name: value} for t, value in series]
                 if points:
                     st.line_chart(points, x="秒", y=name, height=160)
         else:
