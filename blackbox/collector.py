@@ -217,9 +217,16 @@ class Collector:
     def tick(self, now=None):
         if self.archive_retries:
             self.finish_archive_retries()
-        reading = self.hardware.input.read() if self.hardware is not None else None
-        now = monotonic() if now is None else now
-        lid = reading[1] if reading is not None else self.lid_open
+        real_time = now is None
+        reading = None
+        lid = self.lid_open
+        if self.hardware is not None:
+            if self.active is None or self.active.writer.stopping.is_set():
+                lid = self.hardware.input.read_lid()
+            else:
+                reading = self.hardware.input.read()
+                lid = reading[1]
+        now = monotonic() if real_time else now
         self.preflight.update(int(now * 1000), lid, PREFLIGHT_SETTINGS)
         if self.pending_lid is not None and self.preflight.value is self.lid_open:
             self.pending_lid.set_result({"ok": True})
@@ -245,6 +252,10 @@ class Collector:
                 reply.set_result({"ok": False, "message": str(error)})
         active = self.active
         if active is not None and not active.writer.stopping.is_set():
+            if self.hardware is not None and reading is None:
+                reading = self.hardware.input.read()
+                if real_time:
+                    now = monotonic()
             self.sample(active, now, pending_grant, reading)
         elif pending_grant is not None:
             pending_grant[1].set_result({"ok": False, "message": "行程记录已停止"})

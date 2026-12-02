@@ -13,7 +13,7 @@ from zipfile import ZipFile
 from blackbox.collector import Collector
 from blackbox.control import Command, Rejected, decode_request
 from blackbox.engine import Settings, evaluate
-from blackbox.hardware import TemperatureWorker
+from blackbox.hardware import HardwareInput, TemperatureWorker
 from blackbox.inputs import read_frames
 from blackbox.storage import archive_trip, open_readonly, read_trip, trip_path
 
@@ -25,7 +25,10 @@ class HardwareCollectorTest(unittest.TestCase):
         self.data_dir = Path(directory.name)
         self.worker = TemperatureWorker(lambda: 22)
         self.lid, self.button = False, False
-        inputs = SimpleNamespace(read=lambda: ((0, 0, 1), self.lid, self.button, {}), temperature=self.worker)
+        self.imu = Mock()
+        self.imu.read.return_value = (0, 0, 1)
+        gpio = SimpleNamespace(read=lambda: (self.lid, self.button), read_lid=lambda: self.lid)
+        inputs = HardwareInput(self.imu, gpio, self.worker)
         self.output = Mock()
         hardware = SimpleNamespace(input=inputs, output=self.output, metadata={"accel_range_g": 8})
         self.collector = Collector(self.data_dir, hardware)
@@ -59,6 +62,15 @@ class HardwareCollectorTest(unittest.TestCase):
             self.tick()
         self.assertTrue(reply.result(timeout=1)["ok"])
         return trip_id
+
+    def test_idle_only_reads_lid_and_start_samples_imu_in_same_tick(self):
+        self.imu.read.assert_not_called()
+        for _ in range(50):
+            self.tick()
+        self.imu.read.assert_not_called()
+        self.command("start", trip_id=f"TR-{uuid4().hex}", settings=Settings(), scenario="hardware")
+        self.imu.read.assert_called_once()
+        self.assertEqual(self.collector.active.monitor.last_t, 0)
 
     def test_modes_and_readonly_status_are_checked_by_backend(self):
         self.assertEqual(self.command("status", "visitor").result()["mode"], "hardware")

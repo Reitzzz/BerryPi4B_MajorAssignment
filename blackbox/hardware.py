@@ -203,6 +203,10 @@ class GPIO:
                                                 output_value=value.INACTIVE)
         self.request = gpiod.request_lines(config.gpio_chip, consumer="transport-blackbox", config=line_config)
 
+    def read_lid(self):
+        with self.lock:
+            return self.request.get_value(self.config.lid_pin) == self.gpiod.line.Value.ACTIVE
+
     def read(self):
         with self.lock:
             return tuple(value == self.gpiod.line.Value.ACTIVE for value in
@@ -225,6 +229,13 @@ class GPIO:
 class HardwareInput:
     def __init__(self, imu, gpio, temperature):
         self.imu, self.gpio, self.temperature = imu, gpio, temperature
+
+    def read_lid(self):
+        try:
+            return self.gpio.read_lid()
+        except OSError:
+            # 发运前没有行程可记录诊断，交给箱盖消抖处理缺测。
+            return None
 
     def read(self):
         errors = {}
