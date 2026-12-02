@@ -8,7 +8,7 @@ import sqlite3
 from uuid import uuid4
 import zipfile
 
-from .engine import RAW_FIELDS
+from .engine import RAW_FIELDS, TripMonitor
 
 
 SCHEMA = """
@@ -45,6 +45,20 @@ def write_replay(db, name, source, monitor, samples):
         db.executemany(SAMPLE_INSERT, samples)
         db.executemany(EVENT_INSERT, monitor.events)
     return trip_id
+
+
+def verify_replay(db, frames, settings):
+    monitor = TripMonitor(settings)
+    rows = db.execute(f"SELECT {', '.join(SAMPLE_FIELDS)} FROM samples ORDER BY t_ms")
+    for frame, row in zip(frames, rows, strict=True):
+        if monitor.feed(frame) != tuple(row):
+            raise ValueError(f"回放采样与 SQLite 不符，行程毫秒 {frame.t_ms}")
+    if monitor.last_t is None:
+        raise ValueError("行程需要至少一帧输入")
+    events = db.execute(f"SELECT {', '.join(EVENT_FIELDS)} FROM events ORDER BY id")
+    for event, row in zip(monitor.events, events, strict=True):
+        if tuple(event[key] for key in EVENT_FIELDS) != tuple(row):
+            raise ValueError(f"回放事件与 SQLite 不符，事件编号 {event['id']}")
 
 
 def csv_tables(db):
