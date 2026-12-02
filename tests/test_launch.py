@@ -85,7 +85,7 @@ class LaunchTest(unittest.TestCase):
         dashboard = Mock()
         dashboard.poll.return_value = None
         argv = ["launch", "--data-dir", "data", "--mode", "hardware", "--hardware-config",
-                "config/hardware.example.json", "--host", "0.0.0.0", "--port", "8765"]
+                "config/hardware.example.json", "--host", "0.0.0.0", "--port", "8765", "--zip-level", "3"]
         with (patch("sys.argv", argv), patch("blackbox.launch.os", SimpleNamespace(name="posix", environ={})),
               patch("blackbox.launch.signal.signal"), patch("blackbox.launch.subprocess.Popen", side_effect=[collector, dashboard]) as popen,
               redirect_stderr(StringIO()), self.assertRaises(SystemExit) as error):
@@ -93,6 +93,7 @@ class LaunchTest(unittest.TestCase):
         self.assertEqual(error.exception.code, 1)
         collector_args, dashboard_args = [call.args[0] for call in popen.call_args_list]
         self.assertEqual(collector_args[0], dashboard_args[0])
+        self.assertEqual(collector_args[collector_args.index("--zip-level") + 1], "3")
         self.assertIn("blackbox.collector", collector_args)
         self.assertIn(str(Path("config/hardware.example.json").resolve()), collector_args)
         environment = popen.call_args_list[1].kwargs["env"]

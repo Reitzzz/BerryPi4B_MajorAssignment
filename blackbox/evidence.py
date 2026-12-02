@@ -238,9 +238,9 @@ def timeline_figure(db, chart_label, input_type, settings, baseline):
     return fig
 
 
-def make_archive(out, *, csv_db=None):
+def make_archive(out, *, csv_db=None, compresslevel=6):
     archive = out / "evidence.zip"
-    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=compresslevel) as bundle:
         for filename in ("trip.sqlite", "timeline.png", "report.md"):
             bundle.write(out / filename, arcname=filename)
         if csv_db is None:

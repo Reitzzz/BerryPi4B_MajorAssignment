@@ -174,12 +174,12 @@ class CollectorTest(unittest.TestCase):
         archive.unlink()
         entered, release = Event(), Event()
 
-        def blocked_archive(path):
+        def blocked_archive(path, *, zip_level):
             entered.set()
             if not release.wait(5):
                 raise TimeoutError("重试未释放")
             from blackbox.storage import archive_trip
-            archive_trip(path)
+            archive_trip(path, zip_level=zip_level)
 
         with patch("blackbox.collector.archive_trip", side_effect=blocked_archive) as worker:
             replies = [Future(), Future()]

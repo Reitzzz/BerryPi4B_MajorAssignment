@@ -21,6 +21,11 @@ LOG = logging.getLogger(__name__)
 TRIP_ID = re.compile(r"TR-[0-9a-f]{32}")
 
 
+def add_storage_options(parser):
+    parser.add_argument("--zip-level", type=int, choices=(1, 3, 6), default=6,
+                        help="证据包 DEFLATE 压缩级别，默认 6，较低级别可用于比较打包和传输耗时")
+
+
 def scenario_name(scenario):
     return {"demo": "固定行程回放", "manual": "手动仿真", "hardware": "传感器实测"}[scenario]
 
@@ -138,7 +143,7 @@ def recover_interrupted(data_dir):
 _plot_lock = Lock()
 
 
-def archive_trip(path):
+def archive_trip(path, *, zip_level=6):
     with TemporaryDirectory(prefix=".evidence-", dir=path.parent) as tmp:
         out = Path(tmp)
         with closing(open_readonly(path)) as live, closing(sqlite3.connect(out / "trip.sqlite")) as snapshot:
@@ -159,7 +164,7 @@ def archive_trip(path):
                 figure = timeline_figure(snapshot, trip_id[:11], source, settings, baseline)
                 figure.savefig(out / "timeline.png", dpi=150)
             (out / "report.md").write_text(report, encoding="utf-8")
-            archive = make_archive(out, csv_db=snapshot)
+            archive = make_archive(out, csv_db=snapshot, compresslevel=zip_level)
         archive.replace(path.parent / "evidence.zip")
 
 
@@ -174,12 +179,13 @@ class Record:
 
 
 class TripWriter:
-    def __init__(self, path, trip_id, settings, scenario, *, hardware_config=None):
+    def __init__(self, path, trip_id, settings, scenario, *, hardware_config=None, zip_level=6):
         self.path = path
         self.trip_id = trip_id
         self.settings = settings
         self.scenario = scenario
         self.hardware_config = hardware_config
+        self.zip_level = zip_level
         self.queue = Queue(maxsize=500)
         self.ready = Future()
         self.finished = Future()
@@ -321,7 +327,7 @@ class TripWriter:
 
         if self.complete:
             try:
-                archive_trip(self.path)
+                archive_trip(self.path, zip_level=self.zip_level)
             except (OSError, sqlite3.Error, ValueError) as error:
                 self.finished.set_exception(error)
                 return

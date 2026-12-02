@@ -247,11 +247,11 @@ class HardwareCollectorTest(unittest.TestCase):
         active = self.collector.active
         entered, release = Event(), Event()
 
-        def archive(path):
+        def archive(path, *, zip_level):
             entered.set()
             if not release.wait(5):
                 raise TimeoutError("test did not release archive")
-            return archive_trip(path)
+            return archive_trip(path, zip_level=zip_level)
 
         with patch("blackbox.storage.archive_trip", side_effect=archive):
             try:

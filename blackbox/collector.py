@@ -17,7 +17,7 @@ from .control import REQUEST_TIMEOUT, Command, Rejected, socket_path, unix_serve
 from .engine import DebouncedSwitch, Frame, Settings, TripMonitor
 from .inputs import DEMO_SCENARIO, UPRIGHT, value_at
 from .storage import (
-    Record, TripWriter, archive_trip, open_readonly, own_data_dir,
+    Record, TripWriter, add_storage_options, archive_trip, open_readonly, own_data_dir,
     read_trip, recover_interrupted, scenario_from_trip, settings_from_trip, trip_path,
 )
 
@@ -78,8 +78,9 @@ class ActiveTrip:
 
 
 class Collector:
-    def __init__(self, data_dir, hardware=None):
+    def __init__(self, data_dir, hardware=None, *, zip_level=6):
         self.data_dir = data_dir
+        self.zip_level = zip_level
         self.commands = Queue(maxsize=32)
         self.command_guard = Lock()
         self.stop = Event()
@@ -128,7 +129,7 @@ class Collector:
         self.active = ActiveTrip(
             command, TripMonitor(command.settings, retain_events=False),
             TripWriter(path, command.trip_id, command.settings, command.scenario,
-                       hardware_config=self.hardware.metadata if self.hardware is not None else None), now, [reply]
+                       hardware_config=self.hardware.metadata if self.hardware is not None else None, zip_level=self.zip_level), now, [reply]
         )
         if self.hardware is not None:
             self.hardware.input.temperature.begin_trip(now)
@@ -158,7 +159,7 @@ class Collector:
             if completed and not archive.is_file():
                 if self.active is not None:
                     raise Rejected("请在当前行程结束后重试归档")
-                job = self.archive_executor.submit(archive_trip, path)
+                job = self.archive_executor.submit(archive_trip, path, zip_level=self.zip_level)
                 self.archive_retries[command.trip_id] = job, [reply]
                 return
             reply.set_result({"ok": completed, "status": trip["status"],
@@ -372,6 +373,7 @@ def main():
     parser.add_argument("--mode", choices=("simulator", "hardware"), default="simulator")
     parser.add_argument("--hardware-config", type=Path)
     parser.add_argument("--check-config", action="store_true", help="仅校验硬件配置，不访问设备")
+    add_storage_options(parser)
     args = parser.parse_args()
     data_dir = args.data_dir.resolve()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
@@ -414,7 +416,7 @@ def main():
                 hardware = resources.enter_context(Hardware(config))
             except (OSError, ValueError, RuntimeError) as error:
                 parser.exit(1, f"硬件初始化失败：{error}\n")
-        collector = Collector(data_dir, hardware)
+        collector = Collector(data_dir, hardware, zip_level=args.zip_level)
         previous = signal.signal(signal.SIGTERM, lambda *_: collector.stop.set())
         resources.callback(signal.signal, signal.SIGTERM, previous)
         with unix_server(path, accounts, collector) as server:
