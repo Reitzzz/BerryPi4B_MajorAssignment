@@ -19,6 +19,7 @@ CREATE TABLE samples (
     lid_open INTEGER, button_pressed INTEGER, grant_actor TEXT,
     total_g REAL, tilt_deg REAL, delta_c REAL,
     phase TEXT, led TEXT, buzzer INTEGER);
+CREATE INDEX samples_valid_temp ON samples(t_ms) WHERE temp_c IS NOT NULL;
 CREATE TABLE events (
     id INTEGER PRIMARY KEY, t_ms INTEGER NOT NULL REFERENCES samples(t_ms),
     kind TEXT NOT NULL, level TEXT NOT NULL, detail TEXT NOT NULL,
