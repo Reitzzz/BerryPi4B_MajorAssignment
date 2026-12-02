@@ -22,6 +22,8 @@ TRIP_ID = re.compile(r"TR-[0-9a-f]{32}")
 
 
 def add_storage_options(parser):
+    parser.add_argument("--commit-window-ms", type=int, choices=(100, 500), default=100,
+                        help="普通采样的最长攒批等待，默认 100 ms，500 ms 为减少写入的试验档")
     parser.add_argument("--zip-level", type=int, choices=(1, 3, 6), default=6,
                         help="证据包 DEFLATE 压缩级别，默认 6，较低级别可用于比较打包和传输耗时")
 
@@ -179,13 +181,15 @@ class Record:
 
 
 class TripWriter:
-    def __init__(self, path, trip_id, settings, scenario, *, hardware_config=None, zip_level=6):
+    def __init__(self, path, trip_id, settings, scenario, *, hardware_config=None, zip_level=6, commit_window_ms=100):
         self.path = path
         self.trip_id = trip_id
         self.settings = settings
         self.scenario = scenario
         self.hardware_config = hardware_config
         self.zip_level = zip_level
+        self.batch_seconds = commit_window_ms / 1000
+        self.batch_limit = 25 if commit_window_ms == 500 else 32
         self.queue = Queue(maxsize=500)
         self.ready = Future()
         self.finished = Future()
@@ -211,6 +215,11 @@ class TripWriter:
                 self.complete = complete
                 self.error = error
                 self.stopping.set()
+                try:
+                    self.queue.put_nowait(None)
+                except Full:
+                    # 满队列已有可读记录，写端无需唤醒。
+                    pass
 
     def create(self, db):
         db.execute("PRAGMA journal_mode=WAL")
@@ -287,16 +296,25 @@ class TripWriter:
                 db.execute("PRAGMA foreign_keys=ON")
                 self.ready.set_result(None)
                 while not self.stopping.is_set() or not self.queue.empty():
-                    try:
-                        batch = [self.queue.get(timeout=0.10)]
-                    except Empty:
-                        continue
-                    deadline = monotonic() + 0.10
-                    while len(batch) < 32:
+                    item = self.queue.get()
+                    if item is None:
+                        break
+                    batch = [item]
+                    deadline = monotonic() + self.batch_seconds
+                    while len(batch) < self.batch_limit:
+                        record, reply = batch[-1]
+                        if reply is not None or record.update.new_events or record.update.updated_events:
+                            break
+                        remaining = deadline - monotonic()
+                        if remaining <= 0:
+                            break
                         try:
-                            batch.append(self.queue.get(timeout=max(0, deadline - monotonic())))
+                            item = self.queue.get(timeout=0 if self.stopping.is_set() else remaining)
                         except Empty:
                             break
+                        if item is None:
+                            break
+                        batch.append(item)
                     self.write_batch(db, batch)
                     batch = []
                 with db:
@@ -306,7 +324,9 @@ class TripWriter:
         except (OSError, sqlite3.Error) as error:
             self.finish(False, str(error))
             while not self.queue.empty():
-                batch.append(self.queue.get_nowait())
+                item = self.queue.get_nowait()
+                if item is not None:
+                    batch.append(item)
             for _, reply in batch:
                 if reply is not None:
                     reply[0].set_result({"ok": False, "message": f"记录中断：{error}"})

@@ -165,6 +165,30 @@ class TripStorageTest(unittest.TestCase):
         with own_data_dir(self.data_dir):
             pass
 
+    def test_experimental_window_flushes_at_25_frames_event_and_shutdown(self):
+        trip_id, path = self.new_path()
+        batches = []
+        original = TripWriter.write_batch
+
+        def observe(writer, db, batch):
+            original(writer, db, batch)
+            batches.append([r.update.sample[0] for r, _ in batch])
+
+        with patch.object(TripWriter, "write_batch", observe):
+            writer = TripWriter(path, trip_id, Settings(), "manual", commit_window_ms=500)
+            monitor = TripMonitor(Settings())
+            try:
+                writer.ready.result(timeout=5)
+                for t in range(29):
+                    accel = (2, 0, 0) if t == 26 else (1, 0, 0)
+                    update = monitor.feed_update(Frame(t, accel))
+                    writer.record(Record(update, None, None, False, -1))
+            finally:
+                writer.finish(False)
+                writer.thread.join(timeout=5)
+        self.assertEqual(writer.finished.result(timeout=1), "INTERRUPTED")
+        self.assertEqual(batches, [list(range(25)), [25, 26], [27, 28]])
+
     def test_failed_batch_preserves_committed_peak_and_reports_interruption(self):
         for marker in (False, True):
             with self.subTest(error_marker=marker), own_data_dir(self.data_dir):

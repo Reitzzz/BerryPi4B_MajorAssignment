@@ -78,9 +78,10 @@ class ActiveTrip:
 
 
 class Collector:
-    def __init__(self, data_dir, hardware=None, *, zip_level=6):
+    def __init__(self, data_dir, hardware=None, *, zip_level=6, commit_window_ms=100):
         self.data_dir = data_dir
         self.zip_level = zip_level
+        self.commit_window_ms = commit_window_ms
         self.commands = Queue(maxsize=32)
         self.command_guard = Lock()
         self.stop = Event()
@@ -129,7 +130,8 @@ class Collector:
         self.active = ActiveTrip(
             command, TripMonitor(command.settings, retain_events=False),
             TripWriter(path, command.trip_id, command.settings, command.scenario,
-                       hardware_config=self.hardware.metadata if self.hardware is not None else None, zip_level=self.zip_level), now, [reply]
+                       hardware_config=self.hardware.metadata if self.hardware is not None else None,
+                       zip_level=self.zip_level, commit_window_ms=self.commit_window_ms), now, [reply]
         )
         if self.hardware is not None:
             self.hardware.input.temperature.begin_trip(now)
@@ -416,7 +418,7 @@ def main():
                 hardware = resources.enter_context(Hardware(config))
             except (OSError, ValueError, RuntimeError) as error:
                 parser.exit(1, f"硬件初始化失败：{error}\n")
-        collector = Collector(data_dir, hardware, zip_level=args.zip_level)
+        collector = Collector(data_dir, hardware, zip_level=args.zip_level, commit_window_ms=args.commit_window_ms)
         previous = signal.signal(signal.SIGTERM, lambda *_: collector.stop.set())
         resources.callback(signal.signal, signal.SIGTERM, previous)
         with unix_server(path, accounts, collector) as server:

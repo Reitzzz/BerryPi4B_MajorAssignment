@@ -46,7 +46,7 @@ def main():
         parser.error("硬件模式必须且仅在该模式下指定 --hardware-config")
     data_dir = args.data_dir.resolve()
     collector_command = [sys.executable, "-m", "blackbox.collector", "--data-dir", str(data_dir), "--mode", args.mode,
-                         "--zip-level", str(args.zip_level)]
+                         "--zip-level", str(args.zip_level), "--commit-window-ms", str(args.commit_window_ms)]
     if args.hardware_config is not None:
         collector_command.extend(["--hardware-config", str(args.hardware_config.resolve())])
     dashboard_command = [sys.executable, "-m", "streamlit", "run", str(ROOT / "blackbox/dashboard.py"),
