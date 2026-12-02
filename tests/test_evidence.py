@@ -3,7 +3,7 @@ import sqlite3
 import unittest
 
 from blackbox.engine import Frame, Settings, evaluate
-from blackbox.evidence import verify_replay, write_replay
+from blackbox.evidence import timeline_series, verify_replay, write_replay
 
 
 class ReplayTest(unittest.TestCase):
@@ -20,3 +20,15 @@ class ReplayTest(unittest.TestCase):
             db.execute("UPDATE events SET peak_g=1")
             with self.assertRaisesRegex(ValueError, "事件"):
                 verify_replay(db, iter(frames), settings)
+
+
+class TimelineTest(unittest.TestCase):
+    def test_bucket_preserves_short_extrema_gaps_and_switch_edges(self):
+        frames = [Frame(t, (v, 0, 0) if v is not None else None, lid_open=t == 2)
+                  for t, v in enumerate((1, -4, 6, 2, None, 1, 1, 1))]
+        monitor, samples = evaluate(frames, Settings())
+        with closing(sqlite3.connect(":memory:")) as db:
+            write_replay(db, "plot", "test", monitor, samples)
+            analog, switches = timeline_series(db, pixels=1)
+        self.assertEqual(analog[0], [(0, 1), (1, -4), (2, 6), (3, 2), (4, None), (5, 1), (7, 1)])
+        self.assertEqual(switches[0], [(0, 0), (2, 1), (3, 0), (7, 0)])

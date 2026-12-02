@@ -136,38 +136,94 @@ def render_report(db, trip_id, input_name, input_type, trip_settings, *, include
     return "\n".join(report_lines)
 
 
+class PlotEnvelope:
+    """Keep the first, lowest, highest and last point of each time bucket."""
+
+    def __init__(self):
+        self.points = []
+        self.first = self.low = self.high = self.last = None
+        self.bucket = None
+
+    def flush(self):
+        if self.first is not None:
+            self.points.extend(sorted({self.first, self.low, self.high, self.last}))
+            self.first = None
+
+    def add(self, bucket, t, value):
+        if value is None:
+            self.flush()
+            if self.points and self.points[-1][1] is not None:
+                self.points.append((t, None))
+            return
+        point = (t, value)
+        if self.first is None or bucket != self.bucket:
+            self.flush()
+            self.first = self.low = self.high = point
+            self.bucket = bucket
+        elif value < self.low[1]:
+            self.low = point
+        elif value > self.high[1]:
+            self.high = point
+        self.last = point
+
+
+def timeline_series(db, pixels):
+    start, end = db.execute("SELECT (SELECT MIN(t_ms) FROM samples), (SELECT MAX(t_ms) FROM samples)").fetchone()
+    envelopes = [PlotEnvelope() for _ in range(6)]
+    switches = [[], []]
+    if start is not None:
+        span = end - start + 1
+        rows = db.execute("""
+            SELECT t_ms, ax_g, ay_g, az_g, total_g, tilt_deg, temp_c, lid_open, button_pressed
+            FROM samples ORDER BY t_ms
+        """)
+        for row in rows:
+            t = row[0]
+            bucket = (t - start) * pixels // span
+            for index, value in enumerate(row[1:7]):
+                # 温度只在转换完成时有点，散点之间的空帧是正常采样节奏。
+                if index != 5 or value is not None:
+                    envelopes[index].add(bucket, t, value)
+            for series, value in zip(switches, row[7:]):
+                if not series or value != series[-1][1]:
+                    series.append((t, value))
+        for series in switches:
+            if series[-1][0] != end:
+                series.append((end, series[-1][1]))
+    for envelope in envelopes:
+        envelope.flush()
+    return [envelope.points for envelope in envelopes], switches
+
+
+def plot_xy(points, offset=0):
+    return ([t / 1000 for t, _ in points], [v + offset if v is not None else None for _, v in points])
+
+
 def timeline_figure(db, chart_label, input_type, settings, baseline):
     from matplotlib.figure import Figure
 
-    chart_rows = db.execute("""
-        SELECT t_ms, total_g, tilt_deg, temp_c, lid_open, button_pressed, ax_g, ay_g, az_g
-        FROM samples ORDER BY t_ms
-    """).fetchall()
+    analog, switches = timeline_series(db, pixels=1500)
     high_events = db.execute("SELECT t_ms, kind FROM events WHERE level = 'HIGH' ORDER BY id").fetchall()
 
-    times = [r[0] / 1000 for r in chart_rows]
     fig = Figure(figsize=(10, 7), layout="constrained")
     axes = fig.subplots(4, 1, sharex=True)
     fig.suptitle(f"Transport record  /  {chart_label}  /  {input_type}", x=0.08, ha="left")
-    for col, name, color in [(6, "X", "#ad7747"), (7, "Y", "#869143"), (8, "Z", "#7593af")]:
-        axes[0].plot(times, [r[col] for r in chart_rows], color=color, linewidth=1, label=name)
-    axes[0].plot(times, [r[1] for r in chart_rows], color="#18556d", linewidth=1.5, label="Total")
+    for points, name, color in zip(analog[:3], ("X", "Y", "Z"), ("#ad7747", "#869143", "#7593af")):
+        axes[0].plot(*plot_xy(points), color=color, linewidth=1, label=name)
+    axes[0].plot(*plot_xy(analog[3]), color="#18556d", linewidth=1.5, label="Total")
     axes[0].legend(loc="upper left", ncol=4, fontsize=8, frameon=False)
     axes[0].axhline(settings.shock_g, color="#b04d22", linestyle="--", linewidth=0.9)
     axes[0].set_ylabel("Accel (g)")
-    axes[1].plot(times, [r[2] for r in chart_rows], color="#41682a")
+    axes[1].plot(*plot_xy(analog[4]), color="#41682a")
     axes[1].axhline(settings.tilt_deg, color="#b04d22", linestyle="--", linewidth=0.9)
     axes[1].set_ylabel("Tilt (deg)")
-    temperature_points = [(r[0] / 1000, r[3]) for r in chart_rows if r[3] is not None]
-    if temperature_points:
-        tx, ty = zip(*temperature_points)
-        axes[2].scatter(tx, ty, s=16, color="#a75527")
+    if analog[5]:
+        axes[2].scatter(*plot_xy(analog[5]), s=16, color="#a75527")
     if baseline is not None:
         axes[2].axhline(baseline + settings.rise_c, color="#b04d22", linestyle="--", linewidth=0.9)
     axes[2].set_ylabel("Temp (°C)")
-    axes[3].step(times, [r[4] for r in chart_rows], where="post", color="#18556d")
-    axes[3].step(times, [2 + r[5] if r[5] is not None else None for r in chart_rows],
-                 where="post", color="#745185")
+    axes[3].step(*plot_xy(switches[0]), where="post", color="#18556d")
+    axes[3].step(*plot_xy(switches[1], offset=2), where="post", color="#745185")
     axes[3].set_yticks([0, 1, 2, 3], ["Closed", "Open", "Released", "Pressed"])
     axes[3].set_ylim(-0.3, 3.3)
     axes[3].set_xlabel("Trip time (s)")
