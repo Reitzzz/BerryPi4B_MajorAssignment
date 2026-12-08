@@ -1,11 +1,13 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
+import signal
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 import unittest
 from unittest.mock import patch
 
-from blackbox.collector import Collector
+from blackbox.collector import Collector, install_stop_handlers
 from blackbox.control import Command, Rejected
 
 
@@ -28,3 +30,15 @@ class CollectorShutdownTest(unittest.TestCase):
                 with self.assertRaisesRegex(Rejected, "采集进程已停止"):
                     collector.submit(command)
                 self.assertFalse(collector.lid_open)
+
+    def test_both_signals_only_set_stop_and_are_restored(self):
+        with TemporaryDirectory(prefix="bb-signal-") as directory:
+            collector = Collector(Path(directory))
+            original = {signum: signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGINT)}
+            with ExitStack() as resources:
+                install_stop_handlers(collector, resources)
+                self.assertFalse(collector.stop.is_set())
+                # 清理期再按 Ctrl+C 也只能置位，不得打断尾批落盘。
+                signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+                self.assertTrue(collector.stop.is_set())
+            self.assertEqual({signum: signal.getsignal(signum) for signum in original}, original)

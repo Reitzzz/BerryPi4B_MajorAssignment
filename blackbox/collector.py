@@ -377,6 +377,13 @@ class Collector:
                 self.finish_archive_retries()
 
 
+def install_stop_handlers(collector, resources):
+    """两个信号都只置位停止标志；清理期再按 Ctrl+C 不得打断落盘与套接字收尾。"""
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        previous = signal.signal(signum, lambda *_: collector.stop.set())
+        resources.callback(signal.signal, signum, previous)
+
+
 def main():
     parser = argparse.ArgumentParser(description="运行运输黑匣子采集进程")
     parser.add_argument("--data-dir", type=Path, default=Path("data"))
@@ -427,8 +434,7 @@ def main():
             except (OSError, ValueError, RuntimeError) as error:
                 parser.exit(1, f"硬件初始化失败：{error}\n")
         collector = Collector(data_dir, hardware, zip_level=args.zip_level, commit_window_ms=args.commit_window_ms)
-        previous = signal.signal(signal.SIGTERM, lambda *_: collector.stop.set())
-        resources.callback(signal.signal, signal.SIGTERM, previous)
+        install_stop_handlers(collector, resources)
         with unix_server(path, accounts, collector) as server:
             path.chmod(0o600)
             thread = Thread(target=server.serve_forever, name="control")
