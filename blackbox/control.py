@@ -98,7 +98,11 @@ class ControlHandler(StreamRequestHandler):
             result = {"ok": False, "message": str(error)}
         except (FutureTimeout, TimeoutError):
             result = {"ok": False, "outcome_unknown": True, "message": "命令超时，请核对行程当前状态"}
-        self.wfile.write(json.dumps(result, ensure_ascii=False).encode("utf-8") + b"\n")
+        try:
+            self.wfile.write(json.dumps(result, ensure_ascii=False).encode("utf-8") + b"\n")
+        except (BrokenPipeError, ConnectionResetError):
+            # 客户端已断开时命令已交给采集进程，不必再抛异常刷 traceback。
+            return
 
 
 def socket_path(data_dir):
