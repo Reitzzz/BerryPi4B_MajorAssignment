@@ -328,7 +328,8 @@ class TripWriter:
                     status = "COMPLETED" if self.complete else "INTERRUPTED"
                     db.execute("UPDATE trip SET status=?, ended_utc=?, error=?",
                                (status, utc_now() if self.complete else None, self.error))
-        except (OSError, sqlite3.Error) as error:
+        # 任意异常都必须终结 Future：采集端靠 finished/ready 释放活跃行程，线程静默退会永久锁死。
+        except Exception as error:
             self.finish(False, str(error))
             while not self.queue.empty():
                 item = self.queue.get_nowait()
@@ -355,7 +356,7 @@ class TripWriter:
         if self.complete:
             try:
                 archive_trip(self.path, zip_level=self.zip_level)
-            except (OSError, sqlite3.Error, ValueError) as error:
+            except Exception as error:
                 self.finished.set_exception(error)
                 return
         self.finished.set_result(status)

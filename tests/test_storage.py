@@ -53,6 +53,35 @@ class TripStorageTest(unittest.TestCase):
         self.assertIsNone(trips[live_id]["ended_utc"])
         self.assertEqual(bad_path.read_bytes(), b"SQLite file damaged")
 
+    def test_writer_terminates_futures_when_archive_raises(self):
+        # 归档里的 Matplotlib 渲染异常不在旧捕获列表内；漏掉会永久占住活跃行程。
+        trip_id, path = self.new_path()
+        with patch("blackbox.storage.archive_trip", side_effect=RuntimeError("渲染失败")):
+            writer = TripWriter(path, trip_id, Settings(), "manual")
+            writer.ready.result(timeout=5)
+            writer.finish(True)
+            writer.thread.join(timeout=5)
+        self.assertFalse(writer.thread.is_alive())
+        self.assertTrue(writer.finished.done())
+        self.assertIsInstance(writer.finished.exception(), RuntimeError)
+
+    def test_writer_terminates_futures_when_batch_write_raises(self):
+        trip_id, path = self.new_path()
+        writer = TripWriter(path, trip_id, Settings(), "manual", commit_window_ms=500)
+        monitor = TripMonitor(Settings())
+        reply = Future()
+        with patch.object(TripWriter, "write_batch", side_effect=RuntimeError("提交失败")):
+            try:
+                writer.ready.result(timeout=5)
+                writer.record(Record(monitor.feed_update(Frame(0, (1, 0, 0))), None, None, False, -1),
+                              (reply, {"ok": True}))
+            finally:
+                writer.finish(False)
+                writer.thread.join(timeout=5)
+        self.assertFalse(writer.thread.is_alive())
+        self.assertIsInstance(writer.finished.exception(), RuntimeError)
+        self.assertFalse(reply.result(timeout=1)["ok"])
+
     def test_history_accepts_untimed_legacy_replay(self):
         for replayed_utc in (None, "2026-11-23T12:00:00+00:00"):
             trip_id, path = self.new_path()
