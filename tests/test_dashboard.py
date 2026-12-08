@@ -97,6 +97,21 @@ class LiveCurvesTest(unittest.TestCase):
         self.assertEqual(tilt, [])
         self.assertEqual(temp, [(31_000, 22)])
 
+    def test_missing_readings_and_dynamic_frames_break_the_line(self):
+        from contextlib import closing
+        import sqlite3
+        from blackbox.dashboard import live_curves
+
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("CREATE TABLE samples(t_ms INTEGER PRIMARY KEY, total_g, tilt_deg, temp_c)")
+            db.executemany("INSERT INTO samples VALUES (?, ?, ?, ?)",
+                           ((t, None if t == 31_500 else 1.0, None if t == 31_500 else 0.0, None)
+                            for t in (31_000, 31_400, 31_500, 31_600)))
+            accel, tilt, _ = live_curves(db, 31_600)
+        # 与归档图一致：缺测/动态段插入断点，不跨缺口连线。
+        self.assertIn((31_500, None), accel)
+        self.assertIn((31_500, None), tilt)
+
 
 class DashboardStartTest(unittest.TestCase):
     def setUp(self):

@@ -191,9 +191,11 @@ def live_curves(db, latest):
     """, (start,))
     for t, accel, tilt, temp in rows:
         bucket = (t - start) // 200
-        for envelope, value in zip(envelopes, (accel, tilt, temp)):
-            if value is not None:
-                envelope.add(bucket, t, value)
+        envelopes[0].add(bucket, t, accel)
+        envelopes[1].add(bucket, t, tilt)
+        # 温度只在转换完成时有点；加速度与倾角的 None 是缺测或动态段，要断开而不是连线。
+        if temp is not None:
+            envelopes[2].add(bucket, t, temp)
     for envelope in envelopes:
         envelope.flush()
     return [envelope.points for envelope in envelopes]
