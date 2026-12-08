@@ -143,10 +143,19 @@ def own_data_dir(data_dir):
 
 def recover_interrupted(data_dir):
     for trip in list_trips(data_dir):
-        if trip.get("status") in ("RUNNING", "INTERRUPTED"):
-            with closing(sqlite3.connect(trip_path(data_dir, trip["id"]), timeout=3)) as db, db:
+        path = trip_path(data_dir, trip["id"])
+        failure = path.with_suffix(".error")
+        # 只处理真正停在运行态的库，或仍有写盘失败侧车的库；历史中断行程不再重写。
+        if trip.get("status") != "RUNNING" and not failure.is_file():
+            continue
+        try:
+            with closing(sqlite3.connect(path, timeout=3)) as db, db:
                 db.execute("UPDATE trip SET status='INTERRUPTED', error=? WHERE status='RUNNING'",
                            (trip.get("error") or "采集进程在完成行程前停止",))
+            failure.unlink(missing_ok=True)
+        except (OSError, sqlite3.Error) as error:
+            # 单个历史库修不好不应阻断本次启动；本趟行程的状态由写端单独报告。
+            LOG.warning("行程 %s 的中断标记未更新：%s", trip["id"], error)
 
 
 _plot_lock = Lock()

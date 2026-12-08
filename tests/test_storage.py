@@ -82,6 +82,32 @@ class TripStorageTest(unittest.TestCase):
         self.assertIsInstance(writer.finished.exception(), RuntimeError)
         self.assertFalse(reply.result(timeout=1)["ok"])
 
+    def test_recovery_skips_history_that_is_already_settled(self):
+        trip_id, path = self.new_path()
+        writer = TripWriter(path, trip_id, Settings(), "manual")
+        writer.ready.result(timeout=5)
+        writer.finish(False)
+        writer.thread.join(timeout=5)
+        # 已标为中断且没有写盘失败侧车：不应再被写打开。库损坏后仍能启动即为证据。
+        path.write_bytes(b"SQLite file damaged")
+        recover_interrupted(self.data_dir)
+        self.assertEqual(list_trips(self.data_dir)[0]["status"], "UNREADABLE")
+
+    def test_recovery_clears_failure_sidecar_after_sync(self):
+        trip_id, path = self.new_path()
+        writer = TripWriter(path, trip_id, Settings(), "manual")
+        writer.ready.result(timeout=5)
+        writer.finish(False)
+        writer.thread.join(timeout=5)
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("UPDATE trip SET status='RUNNING'")
+        failure = path.with_suffix(".error")
+        failure.write_text("写盘失败", encoding="utf-8")
+        recover_interrupted(self.data_dir)
+        self.assertFalse(failure.exists())
+        with closing(open_readonly(path)) as db:
+            self.assertEqual(read_trip(db)["status"], "INTERRUPTED")
+
     def test_history_accepts_untimed_legacy_replay(self):
         for replayed_utc in (None, "2026-11-23T12:00:00+00:00"):
             trip_id, path = self.new_path()
