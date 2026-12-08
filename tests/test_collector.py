@@ -2,6 +2,7 @@ from contextlib import closing
 import json
 from pathlib import Path
 import socket
+import sqlite3
 from tempfile import TemporaryDirectory
 from concurrent.futures import Future
 from threading import Event, Thread
@@ -195,6 +196,27 @@ class CollectorTest(unittest.TestCase):
                 self.assertTrue(reply.result(timeout=5)["archive_ready"])
             worker.assert_called_once()
         self.assertTrue(archive.is_file())
+
+    def legacy_replay_trip(self, *, with_row=True):
+        # 离线回放库没有 status 列，直接索引 Row 会抛 IndexError 并击穿采集主循环。
+        trip_id = f"TR-{uuid4().hex}"
+        path = trip_path(self.data_dir, trip_id)
+        path.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("CREATE TABLE trip (id TEXT PRIMARY KEY, name TEXT NOT NULL, source TEXT NOT NULL,"
+                       " settings_json TEXT NOT NULL, replayed_utc TEXT)")
+            if with_row:
+                db.execute("INSERT INTO trip VALUES (?, ?, ?, ?, ?)",
+                           (trip_id, "回放", "synthetic", json.dumps({}), None))
+            db.execute("PRAGMA user_version=0")
+        return trip_id
+
+    def test_legacy_replay_database_does_not_break_the_loop(self):
+        for with_row in (True, False):
+            with self.subTest(with_row=with_row):
+                result = self.command("shipper", "end", trip_id=self.legacy_replay_trip(with_row=with_row))
+                self.assertFalse(result["ok"])
+                self.assertTrue(self.command("shipper", "status")["ok"])
 
     def test_archive_retry_preserves_completed_trip(self):
         trip_id = f"TR-{uuid4().hex}"

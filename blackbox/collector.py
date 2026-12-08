@@ -1,6 +1,6 @@
 import argparse
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import closing, ExitStack
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 import logging
 import os
@@ -17,8 +17,8 @@ from .control import REQUEST_TIMEOUT, Command, Rejected, socket_path, unix_serve
 from .engine import DebouncedSwitch, Frame, Settings, TripMonitor
 from .inputs import DEMO_SCENARIO, UPRIGHT, value_at
 from .storage import (
-    Record, TripWriter, add_storage_options, archive_trip, open_readonly, own_data_dir,
-    read_trip, recover_interrupted, scenario_from_trip, settings_from_trip, trip_path,
+    Record, TripWriter, add_storage_options, archive_trip, load_trip_metadata, own_data_dir,
+    recover_interrupted, scenario_from_trip, settings_from_trip, trip_path,
 )
 
 
@@ -119,12 +119,11 @@ class Collector:
             raise Rejected("已有行程进行中")
         path = trip_path(self.data_dir, command.trip_id)
         if path.exists():
-            with closing(open_readonly(path)) as db:
-                trip = read_trip(db)
-                if scenario_from_trip(trip) != command.scenario or command.settings != settings_from_trip(trip):
-                    raise Rejected("该行程编号已用于不同的发运配置")
-                reply.set_result({"ok": True, "status": trip["status"], "trip_id": command.trip_id})
-                return
+            trip = load_trip_metadata(path)
+            if scenario_from_trip(trip) != command.scenario or command.settings != settings_from_trip(trip):
+                raise Rejected("该行程编号已用于不同的发运配置")
+            reply.set_result({"ok": True, "status": trip.get("status"), "trip_id": command.trip_id})
+            return
         if self.preflight.value is not False or self.preflight.candidate is not False:
             raise Rejected("箱盖尚未确认闭合")
         self.active = ActiveTrip(
@@ -154,17 +153,16 @@ class Collector:
             return
         path = trip_path(self.data_dir, command.trip_id)
         if path.exists():
-            with closing(open_readonly(path)) as db:
-                trip = read_trip(db)
+            trip = load_trip_metadata(path)
             archive = path.parent / "evidence.zip"
-            completed = trip["status"] == "COMPLETED"
+            completed = trip.get("status") == "COMPLETED"
             if completed and not archive.is_file():
                 if self.active is not None:
                     raise Rejected("请在当前行程结束后重试归档")
                 job = self.archive_executor.submit(archive_trip, path, zip_level=self.zip_level)
                 self.archive_retries[command.trip_id] = job, [reply]
                 return
-            reply.set_result({"ok": completed, "status": trip["status"],
+            reply.set_result({"ok": completed, "status": trip.get("status"),
                               "archive_ready": completed and archive.is_file()})
             return
         raise Rejected("未找到该行程")
@@ -251,7 +249,10 @@ class Collector:
         else:
             try:
                 pending_grant = self.handle_command(command, reply, now)
-            except (OSError, ValueError, sqlite3.Error, RuntimeError) as error:
+            except Exception as error:
+                # 已出队的回执必须在同一 tick 内答复，否则客户端要硬等超时。
+                if not isinstance(error, (OSError, ValueError, sqlite3.Error, RuntimeError)):
+                    LOG.exception("命令处理异常")
                 reply.set_result({"ok": False, "message": str(error)})
         active = self.active
         if active is not None and not active.writer.stopping.is_set():
