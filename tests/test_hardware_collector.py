@@ -274,13 +274,14 @@ class HardwareCollectorTest(unittest.TestCase):
     def test_end_output_failure_interrupts_trip_without_double_receipt(self):
         for failure in (OSError("OFF failed"), RuntimeError("output thread failed")):
             with self.subTest(failure=failure):
+                self.output.set.side_effect = None
                 trip_id = self.start()
                 writer = self.collector.active.writer
                 self.output.set.side_effect = failure
                 ended = self.command("end")
                 self.assertFalse(ended.result()["ok"])
                 self.assertEqual(writer.finished.result(timeout=5), "INTERRUPTED")
-                self.output.set.side_effect = None
+                # 后台输出线程死亡后 self.failure 永久非空，下一次关灯仍会抛；不得因此崩退或占住活跃行程。
                 self.tick()
                 self.assertIsNone(self.collector.active)
                 self.assertFalse(writer.complete)

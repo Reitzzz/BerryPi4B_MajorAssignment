@@ -286,7 +286,11 @@ class Collector:
             reply.set_result(result)
         active.end_replies.clear()
         if update_output:
-            self.output.set("OFF")
+            try:
+                self.output.set("OFF")
+            except (OSError, RuntimeError) as error:
+                # 声光是现场提示，关不掉也必须让活跃行程释放，否则整机再也开不了新趟。
+                LOG.error("关闭声光失败，行程照常收尾：%s", error)
         self.button_until = 0
         return True
 
