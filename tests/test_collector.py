@@ -218,6 +218,14 @@ class CollectorTest(unittest.TestCase):
                 self.assertFalse(result["ok"])
                 self.assertTrue(self.command("shipper", "status")["ok"])
 
+    def test_archiving_history_blocks_starting_a_new_trip(self):
+        self.collector.archive_retries = {"TR-busy": (Future(), [])}
+        self.addCleanup(setattr, self.collector, "archive_retries", {})
+        result = self.command("shipper", "start", trip_id=f"TR-{uuid4().hex}", scenario="manual",
+                              thresholds={}, receiver_id="receiver_a")
+        self.assertFalse(result["ok"])
+        self.assertIn("归档", result["message"])
+
     def test_archive_retry_preserves_completed_trip(self):
         trip_id = f"TR-{uuid4().hex}"
         self.assertTrue(self.command("shipper", "set_lid", trip_id=None, open=False)["ok"])

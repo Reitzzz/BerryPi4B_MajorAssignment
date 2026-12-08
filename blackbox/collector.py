@@ -117,6 +117,9 @@ class Collector:
                 self.active.start_replies.append(reply)
                 return
             raise Rejected("已有行程进行中")
+        if self.archive_retries:
+            # 归档重试会占满 4B 的 CPU 与 SD 卡带宽，与实时落盘同时跑不划算。
+            raise Rejected("正在归档历史行程，请稍后再开始运输")
         path = trip_path(self.data_dir, command.trip_id)
         if path.exists():
             trip = load_trip_metadata(path)
