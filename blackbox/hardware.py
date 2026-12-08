@@ -48,9 +48,9 @@ class HardwareConfig:
             if item.name != "w1_device" and type(value) is not expected:
                 raise ValueError(f"硬件配置 {item.name} 类型无效")
         if not 0 <= config.i2c_bus <= 255 or config.imu_address not in (0x68, 0x69):
-            raise ValueError("MPU6050 总线或地址无效")
+            raise ValueError("IMU 总线地址无效")
         if config.accel_range_g not in (2, 4, 8, 16) or not 1 <= config.dlpf <= 6:
-            raise ValueError("MPU6050 量程须为 2/4/8/16 g，DLPF 须为 1..6")
+            raise ValueError("IMU 量程须为 2/4/8/16 g，DLPF 须为 1..6")
         pins = [getattr(config, name) for name in (
             "lid_pin", "button_pin", "red_pin", "green_pin", "blue_pin", "buzzer_pin")]
         if len(set(pins)) != len(pins) or any(not 0 <= pin <= 27 or pin in (2, 3, 4) for pin in pins):
@@ -68,30 +68,57 @@ class HardwareConfig:
 
 
 class MPU6050:
+    # 丝印 MPU6050 的廉价模块常贴 MPU6500 硅片；两者寄存器序列与量程换算一致，
+    # 差别只在 WHO_AM_I 与加速度低通位置（6500 的 CONFIG(0x1A) 只滤陀螺仪）。
+    IDENTITIES = {0x68: "MPU6050", 0x70: "MPU6500"}
+    ACCEL_CONFIG2 = 0x1D
+    DRIFT_WATCHED = (0x19, 0x1B, 0x1C)
+    DRIFT_CHECK_SECONDS = 1.0
+
     def __init__(self, bus, address, range_g, dlpf):
         self.bus, self.address = bus, address
         self.scale = 32768 / range_g
-        if bus.read_byte_data(address, 0x75) != 0x68:
-            raise ValueError("WHO_AM_I 与 MPU6050 不符，请核对设备和 I²C 地址")
+        identity = bus.read_byte_data(address, 0x75)
+        if identity not in self.IDENTITIES:
+            raise ValueError("WHO_AM_I 与 MPU6050/MPU6500 不符，请核对设备和 I²C 地址")
+        self.who_am_i = identity
+        self.dlpf_register = self.ACCEL_CONFIG2 if identity == 0x70 else 0x1A
+        # PLL 时钟、全轴开启、关闭 FIFO，启用 DATA_RDY 状态供轮询，50 Hz 更新。
+        self.settings = {0x6B: 1, 0x6C: 0, 0x1A: dlpf, 0x19: 19,
+                         0x1B: 0, 0x1C: (2, 4, 8, 16).index(range_g) << 3, 0x23: 0, 0x38: 1, 0x6A: 0}
+        if identity == 0x70:
+            # 0x1D 在 MPU6050 上是保留位，不能无条件写。
+            self.settings[self.ACCEL_CONFIG2] = dlpf
         bus.write_byte_data(address, 0x6B, 0x80)
         sleep(0.1)
-        # PLL 时钟、全轴开启、关闭 FIFO，启用 DATA_RDY 状态供轮询，50 Hz 更新。
-        settings = {0x6B: 1, 0x6C: 0, 0x1A: dlpf, 0x19: 19,
-                    0x1B: 0, 0x1C: (2, 4, 8, 16).index(range_g) << 3, 0x23: 0, 0x38: 1, 0x6A: 0}
-        for register, value in settings.items():
-            bus.write_byte_data(address, register, value)
-            if bus.read_byte_data(address, register) != value:
-                raise OSError(f"MPU6050 寄存器 0x{register:02x} 配置回读不符")
+        self.configure()
         sleep(0.1)
+        self.checked_at = monotonic()
+
+    def configure(self):
+        for register, value in self.settings.items():
+            self.bus.write_byte_data(self.address, register, value)
+            if self.bus.read_byte_data(self.address, register) != value:
+                raise OSError(f"IMU 寄存器 0x{register:02x} 配置回读不符")
 
     def read(self):
-        # DATA_RDY 清零后只消费新的测量，主循环迟到不补采历史帧。
-        if not self.bus.read_byte_data(self.address, 0x3A) & 1:
+        # 触碰或供电瞬断会让器件回到上电默认值：量程掉回 ±2 g、分频掉回 1 kHz，
+        # 读数被放大 4 倍却没有任何报错，所以必须周期性核对关键配置。
+        now = monotonic()
+        if now - self.checked_at >= self.DRIFT_CHECK_SECONDS:
+            self.checked_at = now
+            if any(self.bus.read_byte_data(self.address, register) != self.settings[register]
+                   for register in self.DRIFT_WATCHED):
+                self.configure()
+                # 本帧读数已按错误配置采过，丢弃并计入缺测诊断。
+                raise OSError("IMU 配置被复位，已重新下发（本帧丢弃）")
+        # DATA_RDY 在状态字节最低位，与三轴读数一次块读取出，省一半总线事务。
+        raw = bytes(self.bus.read_i2c_block_data(self.address, 0x3A, 7))
+        if len(raw) != 7:
+            raise OSError("IMU 加速度读数不完整")
+        if not raw[0] & 1:
             return None
-        raw = bytes(self.bus.read_i2c_block_data(self.address, 0x3B, 6))
-        if len(raw) != 6:
-            raise OSError("MPU6050 加速度读数不完整")
-        return tuple(value / self.scale for value in struct.unpack(">hhh", raw))
+        return tuple(value / self.scale for value in struct.unpack(">hhh", raw[1:]))
 
 
 def read_temperature(path):
@@ -280,7 +307,11 @@ class Hardware:
             self.output = HardwareOutput(gpio.write)
             self.resources.callback(self.output.close)
             self.input = HardwareInput(imu, gpio, temperature)
-            self.metadata = asdict(self.config) | {"w1_device": str(candidates[0])}
+            self.metadata = asdict(self.config) | {
+                "w1_device": str(candidates[0]),
+                "imu_who_am_i": imu.who_am_i,
+                "imu_dlpf_register": imu.dlpf_register,
+            }
             return self
         except BaseException:
             self.resources.close()

@@ -29,25 +29,51 @@ class HardwareConfigTest(unittest.TestCase):
 
 
 class SensorTest(unittest.TestCase):
-    def test_mpu_configuration_scaling_and_no_new_data(self):
+    def fake_bus(self, identity, registers=None, block=None):
         bus = Mock()
-        registers = {0x75: 0x68, 0x3A: 1}
+        registers = {0x75: identity} if registers is None else registers
         bus.read_byte_data.side_effect = lambda address, register: registers.get(register, 0)
         bus.write_byte_data.side_effect = lambda address, register, value: registers.update({register: value})
-        bus.read_i2c_block_data.return_value = [0x10, 0, 0xF0, 0, 0x7F, 0xFF]
+        bus.read_i2c_block_data.return_value = [1, 0x10, 0, 0xF0, 0, 0x7F, 0xFF] if block is None else block
+        return bus, registers
+
+    def test_mpu6050_configuration_scaling_and_no_new_data(self):
+        bus, registers = self.fake_bus(0x68)
         with patch("blackbox.hardware.sleep"):
             imu = MPU6050(bus, 0x69, 8, 3)
         self.assertEqual(registers[0x19], 19)
         self.assertEqual(registers[0x1C], 16)
         self.assertEqual(registers[0x1A], 3)
         self.assertEqual(registers[0x38], 1)
+        self.assertNotIn(0x1D, registers)  # 6050 上 0x1D 是保留位
         self.assertEqual(imu.read(), (1.0, -1.0, 32767 / 4096))
-        registers[0x3A] = 0
+        bus.read_i2c_block_data.return_value = [0, 0x10, 0, 0xF0, 0, 0x7F, 0xFF]
         self.assertIsNone(imu.read())
-        bus.read_i2c_block_data.assert_called_once_with(0x69, 0x3B, 6)
+        bus.read_i2c_block_data.assert_called_with(0x69, 0x3A, 7)
         registers[0x75] = 0x71
         with self.assertRaisesRegex(ValueError, "WHO_AM_I"):
             MPU6050(bus, 0x68, 8, 3)
+
+    def test_mpu6500_sets_accel_dlpf_and_reports_identity(self):
+        bus, registers = self.fake_bus(0x70)
+        with patch("blackbox.hardware.sleep"):
+            imu = MPU6050(bus, 0x68, 8, 3)
+        self.assertEqual((imu.who_am_i, imu.dlpf_register), (0x70, 0x1D))
+        # 6500 的 CONFIG(0x1A) 只滤陀螺仪，加速度低通必须另写 0x1D。
+        self.assertEqual((registers[0x1A], registers[0x1D]), (3, 3))
+        self.assertEqual(imu.read(), (1.0, -1.0, 32767 / 4096))
+
+    def test_mpu_rewrites_configuration_after_silent_reset(self):
+        bus, registers = self.fake_bus(0x70)
+        with patch("blackbox.hardware.sleep"):
+            imu = MPU6050(bus, 0x68, 8, 3)
+        registers[0x19] = 0     # 分频掉回 1 kHz
+        registers[0x1C] = 0     # 量程掉回 ±2 g
+        imu.checked_at -= MPU6050.DRIFT_CHECK_SECONDS * 2
+        with self.assertRaisesRegex(OSError, "配置被复位"):
+            imu.read()
+        self.assertEqual((registers[0x19], registers[0x1C]), (19, 16))
+        self.assertEqual(imu.read(), (1.0, -1.0, 32767 / 4096))
 
     def test_mpu_rejects_configuration_that_does_not_read_back(self):
         bus = Mock()
@@ -220,11 +246,15 @@ class GPIOTest(unittest.TestCase):
             bus, gpio, imu = Mock(), Mock(), Mock()
             gpio.read.return_value = (False, True)
             imu.read.return_value = (0, 0, 1)
+            imu.who_am_i, imu.dlpf_register = 0x70, 0x1D
             with (patch.dict("sys.modules", {"gpiod": Mock(), "smbus2": SimpleNamespace(SMBus=lambda _: bus)}),
                   patch("blackbox.hardware.GPIO", return_value=gpio),
                   patch("blackbox.hardware.MPU6050", return_value=imu)):
                 with Hardware(HardwareConfig(w1_device=str(path))) as hardware:
                     self.assertEqual(hardware.metadata["w1_device"], str(path))
+                    # 证据包要能自证硅片型号与实际写入的 DLPF 寄存器。
+                    self.assertEqual((hardware.metadata["imu_who_am_i"],
+                                      hardware.metadata["imu_dlpf_register"]), (0x70, 0x1D))
                     self.assertEqual(hardware.input.read()[:3], ((0, 0, 1), False, True))
                     self.assertTrue(hardware.input.temperature.thread.is_alive())
 
