@@ -1,5 +1,6 @@
 from contextlib import closing
 from datetime import datetime, timezone
+from functools import lru_cache
 import os
 from pathlib import Path
 import sqlite3
@@ -80,8 +81,10 @@ def download_evidence(request):
                         headers={"Cache-Control": "private, no-store"})
 
 
-def write_session_cookie(token):
-    component = st.components.v2.component(
+@lru_cache(maxsize=1)
+def session_component():
+    """组件声明只需构造一次；每次登录/退出重复注册会白建一份前端资源。"""
+    return st.components.v2.component(
         "berrypi_session",
         html='<p role="status" hidden>请允许此站点保存会话 Cookie。</p>',
         js="""
@@ -99,7 +102,10 @@ def write_session_cookie(token):
         }
         """,
     )
-    component(data={"name": COOKIE, "token": token, "age": SESSION_SECONDS if token else 0})
+
+
+def write_session_cookie(token):
+    session_component()(data={"name": COOKIE, "token": token, "age": SESSION_SECONDS if token else 0})
 
 
 def login(accounts):
