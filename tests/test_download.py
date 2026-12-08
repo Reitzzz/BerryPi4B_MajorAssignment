@@ -54,3 +54,12 @@ class EvidenceDownloadTest(unittest.TestCase):
                     self.assertEqual(result.status_code, 200 if status == "COMPLETED" else 404)
             self.assertEqual(result.path, archive)
             self.assertIn("no-store", result.headers["cache-control"])
+
+    def test_unreadable_accounts_file_reports_service_unavailable(self):
+        # 账号文件缺失或损坏不是鉴权结论，下载路由要给出可重试的状态而不是 500。
+        with TemporaryDirectory() as directory, patch.dict(os.environ, BLACKBOX_DATA_DIR=directory):
+            request = Request({"type": "http", "headers": [], "path_params": {"trip_id": "TR-x"}})
+            with patch("blackbox.dashboard.load_accounts", side_effect=ValueError("账号文件损坏")):
+                self.assertEqual(download_evidence(request).status_code, 503)
+            with patch("blackbox.dashboard.load_accounts", side_effect=OSError("不可读")):
+                self.assertEqual(download_evidence(request).status_code, 503)

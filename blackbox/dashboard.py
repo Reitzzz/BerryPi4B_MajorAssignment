@@ -56,7 +56,12 @@ def configured_data_dir():
 def download_evidence(request):
     data_dir = configured_data_dir()
     token = request.cookies.get(COOKIE)
-    if Accounts.load(data_dir).identify(token) is None:
+    try:
+        accounts = load_accounts(data_dir)
+    except (OSError, ValueError):
+        # 账号文件缺失或损坏不是鉴权结论，明确告诉客户端稍后重试。
+        return Response(status_code=503, headers={"Cache-Control": "no-store"})
+    if accounts.identify(token) is None:
         return Response(status_code=401, headers={"Cache-Control": "no-store"})
     trip_id = request.path_params["trip_id"]
     if not TRIP_ID.fullmatch(trip_id):
