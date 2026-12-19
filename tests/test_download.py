@@ -23,7 +23,9 @@ class EvidenceDownloadTest(unittest.TestCase):
             passwords = {actor: uuid4().hex for actor in ROLES}
             create_accounts(data_dir, passwords)
             accounts = Accounts.load(data_dir)
-            valid = accounts.login("visitor", passwords["visitor"])
+            valid = accounts.login("shipper", passwords["shipper"])
+            visitor = accounts.login("visitor", passwords["visitor"])
+            receiver = accounts.login("receiver_a", passwords["receiver_a"])
             with patch("blackbox.accounts.time", return_value=0):
                 expired = accounts.login("visitor", passwords["visitor"])
             trip_id = f"TR-{uuid4().hex}"
@@ -45,6 +47,8 @@ class EvidenceDownloadTest(unittest.TestCase):
                 db.executescript(SCHEMA)
                 db.execute("INSERT INTO trip(id,name) VALUES (?,?)", (trip_id, "历史行程"))
             self.assertIsInstance(response(valid), FileResponse)
+            self.assertEqual(response(visitor).status_code, 404)
+            self.assertEqual(response(receiver).status_code, 404)
             with closing(sqlite3.connect(path)) as db:
                 db.execute("ALTER TABLE trip ADD COLUMN status TEXT")
                 for status in ("RUNNING", "INTERRUPTED", "COMPLETED"):
@@ -54,6 +58,10 @@ class EvidenceDownloadTest(unittest.TestCase):
                     self.assertEqual(result.status_code, 200 if status == "COMPLETED" else 404)
             self.assertEqual(result.path, archive)
             self.assertIn("no-store", result.headers["cache-control"])
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("""UPDATE trip SET settings_json='{"receiver_id":"receiver_a"}'""")
+            self.assertEqual(response(receiver).status_code, 200)
+            self.assertEqual(response(visitor).status_code, 404)
 
     def test_unreadable_accounts_file_reports_service_unavailable(self):
         # 账号文件缺失或损坏不是鉴权结论，下载路由要给出可重试的状态而不是 500。

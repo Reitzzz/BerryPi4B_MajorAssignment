@@ -17,7 +17,8 @@ from blackbox.control import request, socket_path
 from blackbox.engine import Settings
 from blackbox.evidence import PlotEnvelope
 from blackbox.storage import (
-    TRIP_ID, history_event_counts, history_revision, list_trips, load_trip_metadata, open_readonly, scenario_from_trip, settings_from_trip, trip_path,
+    TRIP_ID, can_read_trip, history_event_counts, history_revision, list_trips, load_trip_metadata, open_readonly,
+    scenario_from_trip, settings_from_trip, trip_path,
 )
 
 
@@ -62,7 +63,8 @@ def download_evidence(request):
     except (OSError, ValueError):
         # 账号文件缺失或损坏不是鉴权结论，明确告诉客户端稍后重试。
         return Response(status_code=503, headers={"Cache-Control": "no-store"})
-    if accounts.identify(token) is None:
+    actor = accounts.identify(token)
+    if actor is None:
         return Response(status_code=401, headers={"Cache-Control": "no-store"})
     trip_id = request.path_params["trip_id"]
     if not TRIP_ID.fullmatch(trip_id):
@@ -75,7 +77,7 @@ def download_evidence(request):
         trip = load_trip_metadata(path)
     except (OSError, ValueError, sqlite3.Error):
         return Response(status_code=404)
-    if trip.get("status") not in ("COMPLETED", None):
+    if not can_read_trip(actor, trip) or trip.get("status") not in ("COMPLETED", None):
         return Response(status_code=404)
     return FileResponse(archive, filename=f"{trip_id}.zip", media_type="application/zip",
                         headers={"Cache-Control": "private, no-store"})
@@ -317,10 +319,13 @@ def status_view(data_dir, accounts, token):
     actor = accounts.identify(token)
     if actor is None:
         st.rerun()
+    if actor == "visitor":
+        st.info("访客仅可查看公开演示数据。")
+        return
     try:
         guard, cache = history_cache(data_dir)
         with guard:
-            trips = list_trips(data_dir, cache)
+            trips = [trip for trip in list_trips(data_dir, cache) if can_read_trip(actor, trip)]
         pending = st.session_state.get("starting_trip")
         if pending is not None and any(
             trip["id"] == pending[1] and trip.get("status") in ("RUNNING", "COMPLETED", "INTERRUPTED")

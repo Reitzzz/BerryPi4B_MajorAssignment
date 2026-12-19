@@ -27,9 +27,10 @@ class DashboardHistoryTest(unittest.TestCase):
                 db.execute("INSERT INTO trip(id,name) VALUES(?,?)", (trip_id, "离线"))
             entry = str(Path(__file__).resolve().parents[1] / "blackbox/dashboard.py")
             sessions = [AppTest.from_file(entry) for _ in range(2)]
-            actor = SimpleNamespace(identify=lambda token: "visitor")
+            actor = SimpleNamespace(identify=lambda token: "shipper")
             with (patch.dict(os.environ, BLACKBOX_DATA_DIR=directory),
                   patch("blackbox.accounts.Accounts.load", return_value=actor),
+                  patch("blackbox.control.request", return_value={"ok": False}),
                   patch("sqlite3.connect", wraps=sqlite3.connect) as opens):
                 for index, session in enumerate([*sessions, *sessions]):
                     session.run()
@@ -37,6 +38,11 @@ class DashboardHistoryTest(unittest.TestCase):
                     self.assertEqual(session.selectbox[-1].value, trip_id)
                     self.assertEqual(opens.call_count, 2 if index == 0 else 0)
                     opens.reset_mock()
+                actor.identify = lambda token: "visitor"
+                sessions[0].run()
+                self.assertFalse(sessions[0].exception)
+                self.assertFalse(sessions[0].selectbox)
+                opens.assert_not_called()
 
     @patch("blackbox.dashboard.request", return_value={"ok": True, "mode": "simulator", "lid_closed": True})
     def test_unreadable_history_keeps_start_and_live_controls_available(self, request):

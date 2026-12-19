@@ -46,6 +46,18 @@ def settings_from_trip(trip):
     return Settings(**json.loads(trip["settings_json"]))
 
 
+def can_read_trip(actor, trip):
+    if actor == "shipper":
+        return True
+    if actor != "receiver_a" or trip.get("scenario") == "experiment" or not trip.get("settings_json"):
+        return False
+    try:
+        config = json.loads(trip["settings_json"])
+    except (ValueError, TypeError):
+        return False
+    return isinstance(config, dict) and config.get("receiver_id") == actor
+
+
 def utc_now():
     return datetime.now(timezone.utc).isoformat()
 
