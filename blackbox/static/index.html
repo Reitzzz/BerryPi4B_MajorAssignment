@@ -35,19 +35,20 @@
       <div class="mono tripid"></div>
     </div>
     <div class="mode">
-      <button class="on" id="solid"><i data-i="Box"></i>外观</button>
-      <button id="xray"><i data-i="Scan"></i>透视</button>
+      <button class="on" id="solid" aria-pressed="true"><i data-i="Box"></i>外观</button>
+      <button id="xray" aria-pressed="false"><i data-i="Scan"></i>透视</button>
     </div>
     <div class="viewtools">
        <button class="sq" id="plus" aria-label="放大" data-tip="放大"><i data-i="Plus"></i></button>
        <button class="sq" id="minus" aria-label="缩小" data-tip="缩小"><i data-i="Minus"></i></button>
        <button class="sq" id="reset" aria-label="复位视角" data-tip="复位视角"><i data-i="Focus"></i></button>
+       <button class="sq" id="perf" aria-label="低性能模式" aria-pressed="false" data-tip="切换低性能模式"><i data-i="Cpu"></i></button>
        <button class="sq" id="expand" aria-label="展开视图" data-tip="切换大视图"><i data-i="Maximize"></i></button>
     </div>
     <canvas id="axes" width="164" height="152" aria-label="坐标轴"></canvas>
     <button id="alert" hidden></button>
     <button id="fresh" hidden>跟随现场</button>
-    <div id="fallback" hidden>三维不可用 · WebGL 未启用</div>
+    <div id="fallback" role="status" hidden><strong>三维不可用 · WebGL 未启用</strong><small id="fallbackState">读数、时间轴与审批仍可正常使用</small></div>
     <div id="progress" hidden><i></i><span></span></div>
   </div>
   <section id="readings">
