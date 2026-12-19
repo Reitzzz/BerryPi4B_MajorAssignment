@@ -16,6 +16,7 @@ from .accounts import Accounts
 from .control import REQUEST_TIMEOUT, Command, Rejected, socket_path, unix_server
 from .engine import DebouncedSwitch, Frame, Settings, TripMonitor
 from .inputs import DEMO_SCENARIO, UPRIGHT, value_at
+from .monitoring import Monitoring
 from .storage import (
     Record, TripWriter, add_storage_options, archive_trip, load_trip_metadata, own_data_dir,
     recover_interrupted, scenario_from_trip, settings_from_trip, trip_path,
@@ -71,6 +72,27 @@ class ActiveTrip:
     start_replies: list[Future] = field(default_factory=list)
     end_replies: list[Future] = field(default_factory=list)
     last_temp_slot: int = -1
+    monitoring: Monitoring = field(init=False)
+
+    def __post_init__(self):
+        self.monitoring = Monitoring(self.monitor.cfg)
+
+    def progress(self):
+        monitor = self.monitor
+        cfg = monitor.cfg
+        t = monitor.last_t
+        tilt_ms = 0
+        imu_fresh = monitor.last_accel is not None and t - monitor.last_accel <= cfg.max_sample_gap_ms
+        if monitor.tilt_since is not None and imu_fresh:
+            tilt_ms = monitor.last_accel - monitor.tilt_since
+        reference_count = len(monitor.initial_vectors) if imu_fresh else 0
+        return self.monitoring.summary() | {
+            "trip_id": self.trip_id,
+            "reference_samples": cfg.reference_samples if monitor.reference is not None else reference_count,
+            "baseline_samples": cfg.baseline_samples if monitor.baseline is not None else len(monitor.initial_temps),
+            "baseline_c": monitor.baseline, "tilt_elapsed_ms": tilt_ms,
+            "grant_remaining_ms": max(0, monitor.grant_end - t) if t is not None else 0,
+        }
 
     @property
     def trip_id(self):
@@ -184,10 +206,32 @@ class Collector:
                 reply.set_result(result)
             del self.archive_retries[trip_id]
 
+    def self_check(self, now):
+        if self.active is not None:
+            raise Rejected("请在发运前检查设备")
+        closed = self.preflight.value is False and self.preflight.candidate is False
+        if self.hardware is None:
+            return {"ok": True, "mode": self.mode, "lid_closed": closed, "simulated": True}
+        inputs = self.hardware.input
+        accel, lid, button, errors = inputs.read()
+        temp_reader = getattr(inputs.temperature, "peek", inputs.temperature.take)
+        temp, diag = temp_reader(now, started=None)
+        return {"ok": True, "mode": self.mode, "lid_closed": closed and lid is False,
+                "imu": accel, "lid_open": lid, "button_pressed": button, "temp_c": temp,
+                "errors": errors | {k: v for k, v in diag.items() if k == "temperature_error"}}
+
     def handle_command(self, command, reply, now):
+        if command.action == "self_check":
+            reply.set_result(self.self_check(now))
+            return None
         if command.action == "status":
-            reply.set_result({"ok": True, "mode": self.mode, "lid_closed":
-                              self.preflight.value is False and self.preflight.candidate is False})
+            result = {"ok": True, "mode": self.mode, "lid_closed":
+                      self.preflight.value is False and self.preflight.candidate is False}
+            active = self.active
+            if (active is not None and not active.writer.stopping.is_set()
+                    and command.actor in ("shipper", active.monitor.cfg.receiver_id)):
+                result["monitoring"] = active.progress()
+            reply.set_result(result)
             return None
         if self.mode == "hardware" and command.action in ("set_lid", "press_button"):
             raise Rejected("硬件模式不接受模拟箱盖或按钮命令")
@@ -319,6 +363,8 @@ class Collector:
                 active.last_temp_slot = slot
             monitor = active.monitor
             update = monitor.feed_update(Frame(t_ms, accel, temp, lid_open, button, actor))
+            total, angle, delta = update.sample[8:11]
+            active.monitoring.observe(t_ms, total, angle, temp, delta, lid_open, button, diagnostics)
             reply = None
             if future is not None:
                 grant = next(event for event in update.new_events if event["kind"] in ("GRANT", "GRANT_DENIED"))

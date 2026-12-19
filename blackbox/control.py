@@ -12,6 +12,7 @@ REQUEST_LIMIT = 4096
 REQUEST_TIMEOUT = 15
 FIELDS = {
     "status": (set(), False),
+    "self_check": (set(), False),
     "start": ({"trip_id", "receiver_id", "scenario", "thresholds"}, True),
     "end": ({"trip_id"}, True),
     "grant": ({"trip_id"}, True),
@@ -48,7 +49,7 @@ def decode_request(raw, accounts):
         raise Rejected("请重新登录")
     if action not in ("grant", "status") and actor != "shipper":
         raise Rejected("该操作需要发运人账号")
-    if action == "status":
+    if action in ("status", "self_check"):
         return Command(action, actor, None)
     trip_id = raw["trip_id"]
     if (requires_trip or trip_id is not None) and (
