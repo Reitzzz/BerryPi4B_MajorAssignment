@@ -1,4 +1,5 @@
 import argparse
+import json
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
@@ -70,15 +71,52 @@ class ActiveTrip:
     monitor: TripMonitor
     writer: TripWriter
     started_at: float
-    start_replies: list[Future] = field(default_factory=list)
     end_replies: list[Future] = field(default_factory=list)
     last_temp_slot: int = -1
     monitoring: Monitoring = field(init=False)
     experiment: Experiment | None = field(init=False)
+    start_result: Future = field(default_factory=Future, init=False)
+    start_guard: Lock = field(default_factory=Lock, init=False)
+    first_sample_queued: bool = field(default=False, init=False)
 
     def __post_init__(self):
         self.monitoring = Monitoring(self.monitor.cfg)
         self.experiment = Experiment() if self.command.scenario == "experiment" else None
+        self.writer.ready.add_done_callback(self._on_writer_ready)
+        self.writer.finished.add_done_callback(self._on_writer_finished)
+
+    def resolve_start(self, result):
+        with self.start_guard:
+            if not self.start_result.done():
+                self.start_result.set_result(result)
+
+    def subscribe_start(self, reply):
+        def _forward(done):
+            if not reply.done():
+                reply.set_result(done.result())
+        self.start_result.add_done_callback(_forward)
+
+    def _on_writer_ready(self, ready):
+        error = ready.exception()
+        if error is not None:
+            self.resolve_start({
+                "ok": False,
+                "unavailable": True,
+                "outcome_unknown": False,
+                "message": f"行程创建失败：{error}",
+            })
+
+    def _on_writer_finished(self, finished):
+        error = finished.exception()
+        if error is not None:
+            self.resolve_start({
+                "ok": False,
+                "unavailable": True,
+                "outcome_unknown": False,
+                "message": f"记录中断：{error}",
+            })
+        else:
+            self.resolve_start({"ok": False, "message": "行程在首帧落盘前已停止"})
 
     def progress(self):
         monitor = self.monitor
@@ -138,12 +176,13 @@ class Collector:
         if (command.scenario == "hardware") != (self.mode == "hardware"):
             raise Rejected("发运输入方式与采集进程模式不符")
         if self.active is not None:
-            if self.active.trip_id == command.trip_id and (
-                command.settings == self.active.command.settings and command.scenario == self.active.command.scenario
-            ):
-                self.active.start_replies.append(reply)
-                return
-            raise Rejected("已有行程进行中")
+            if self.active.trip_id == command.trip_id:
+                if (command.settings == self.active.command.settings and command.scenario == self.active.command.scenario
+                        and command.shipment == self.active.command.shipment):
+                    self.active.subscribe_start(reply)
+                    return
+                raise Rejected("该行程编号已用于不同的发运配置", code="trip_id_conflict")
+            raise Rejected("已有行程进行中", code="trip_active")
         if self.archive_retries:
             # 归档重试会占满 4B 的 CPU 与 SD 卡带宽，与实时落盘同时跑不划算。
             raise Rejected("正在归档历史行程，请稍后再开始运输")
@@ -151,21 +190,24 @@ class Collector:
         lab = trip_path(self.data_dir / "experiments", command.trip_id)
         path, other = (lab, formal) if command.scenario == "experiment" else (formal, lab)
         if other.exists():
-            raise Rejected("该行程编号已用于不同的发运配置")
+            raise Rejected("该行程编号已用于不同的发运配置", code="trip_id_conflict")
         if path.exists():
             trip = load_trip_metadata(path)
-            if scenario_from_trip(trip) != command.scenario or command.settings != settings_from_trip(trip):
-                raise Rejected("该行程编号已用于不同的发运配置")
+            if (scenario_from_trip(trip) != command.scenario or command.settings != settings_from_trip(trip)
+                    or json.loads(trip.get("shipment_json") or "null") != command.shipment):
+                raise Rejected("该行程编号已用于不同的发运配置", code="trip_id_conflict")
             reply.set_result({"ok": True, "status": trip.get("status"), "trip_id": command.trip_id})
             return
         if self.preflight.value is not False or self.preflight.candidate is not False:
-            raise Rejected("箱盖尚未确认闭合")
+            raise Rejected("箱盖尚未确认闭合", code="lid_not_closed")
         self.active = ActiveTrip(
             command, TripMonitor(command.settings, retain_events=False),
             TripWriter(path, command.trip_id, command.settings, command.scenario,
                        hardware_config=self.hardware.metadata if self.hardware is not None else None,
-                       zip_level=self.zip_level, commit_window_ms=self.commit_window_ms), now, [reply]
+                       shipment=command.shipment, zip_level=self.zip_level, commit_window_ms=self.commit_window_ms),
+            now,
         )
+        self.active.subscribe_start(reply)
         if self.hardware is not None:
             self.hardware.input.temperature.begin_trip(now)
 
@@ -346,13 +388,6 @@ class Collector:
 
     def check_writer(self, active, *, update_output=True):
         writer = active.writer
-        if writer.ready.done():
-            error = writer.ready.exception()
-            result = ({"ok": True, "status": "RUNNING", "trip_id": active.trip_id} if error is None else
-                      {"ok": False, "message": f"行程创建失败：{error}"})
-            for reply in active.start_replies:
-                reply.set_result(result)
-            active.start_replies.clear()
         if not writer.finished.done():
             return False
         error = writer.finished.exception()
@@ -406,11 +441,16 @@ class Collector:
             total, angle, delta = update.sample[8:11]
             active.monitoring.observe(t_ms, total, angle, temp, delta, lid_open, button, diagnostics)
             reply = None
+            is_first_frame = not active.first_sample_queued
             if future is not None and actor is None:
                 reply = future, {"ok": True, "t_ms": t_ms}
             elif future is not None:
                 grant = next(event for event in update.new_events if event["kind"] in ("GRANT", "REJECT", "GRANT_DENIED"))
                 reply = future, {"ok": grant["kind"] != "GRANT_DENIED", "message": grant["detail"]}
+            elif is_first_frame:
+                first_reply = Future()
+                first_reply.add_done_callback(lambda done: active.resolve_start(done.result()))
+                reply = first_reply, {"ok": True, "status": "RUNNING", "trip_id": active.trip_id}
             record = Record(update, monitor.baseline, monitor.reference, monitor.sign_requested,
                             monitor.grant_end, diagnostics, monitor.request_ms, monitor.risk_ms)
         except BaseException as error:
@@ -423,14 +463,30 @@ class Collector:
                     "outcome_unknown": False,
                     "message": f"采样中断：{error or type(error).__name__}",
                 })
+            if not active.first_sample_queued:
+                active.resolve_start({
+                    "ok": False,
+                    "unavailable": True,
+                    "outcome_unknown": False,
+                    "message": f"采样中断：{error or type(error).__name__}",
+                })
             raise
         try:
             active.writer.record(record, reply)
+            if is_first_frame:
+                active.first_sample_queued = True
         except RuntimeError as error:
             active.writer.finish(False, str(error))
             LOG.warning("行程写入队列受限（stage=record, trip_id=%s）：%s", active.trip_id, type(error).__name__)
             if future is not None:
                 future.set_result({
+                    "ok": False,
+                    "unavailable": True,
+                    "outcome_unknown": False,
+                    "message": "写入队列已满，记录中断",
+                })
+            if not active.first_sample_queued:
+                active.resolve_start({
                     "ok": False,
                     "unavailable": True,
                     "outcome_unknown": False,

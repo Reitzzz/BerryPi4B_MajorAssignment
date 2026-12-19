@@ -18,6 +18,10 @@ python -X utf8 -m venv .venv
 .\.venv\Scripts\python.exe -X utf8 -m unittest discover -s tests -v
 ```
 
+## 局域网 Web API
+
+初始化账号、启动同一数据目录的采集器后，运行 `python -m blackbox.web --data-dir data`。默认绑定 `127.0.0.1:8502`，见[HTTP 接口和权限](docs/系统架构与接口设计.md)。公开样例可通过 `GET /api/demo` 读取。真实行程与审批须登录，生产采集通道要求 Linux。
+
 ## 在 Linux VM 运行手机看板
 
 在仓库根目录使用 Python 3.10 或以上版本。采集端与看板应在同一台 VM 上以同一用户运行。

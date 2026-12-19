@@ -235,12 +235,14 @@ class Record:
 
 
 class TripWriter:
-    def __init__(self, path, trip_id, settings, scenario, *, hardware_config=None, zip_level=6, commit_window_ms=100):
+    def __init__(self, path, trip_id, settings, scenario, *, hardware_config=None, shipment=None,
+                 zip_level=6, commit_window_ms=100):
         self.path = path
         self.trip_id = trip_id
         self.settings = settings
         self.scenario = scenario
         self.hardware_config = hardware_config
+        self.shipment = shipment
         self.zip_level = zip_level
         self.batch_seconds = commit_window_ms / 1000
         self.batch_limit = 25 if commit_window_ms == 500 else 32
@@ -284,17 +286,18 @@ class TripWriter:
                 "status TEXT NOT NULL", "started_utc TEXT NOT NULL", "ended_utc TEXT",
                 "last_commit_utc TEXT", "last_t_ms INTEGER", "sign_requested INTEGER NOT NULL DEFAULT 0",
                 "grant_until_ms INTEGER", "error TEXT", "scenario TEXT NOT NULL", "hardware_json TEXT",
-                "request_ms INTEGER", "risk_ms INTEGER",
+                "request_ms INTEGER", "risk_ms INTEGER", "shipment_json TEXT",
             ):
                 db.execute(f"ALTER TABLE trip ADD COLUMN {column}")
             db.execute("PRAGMA user_version=1")
             db.execute("CREATE TABLE diagnostics (t_ms INTEGER PRIMARY KEY REFERENCES samples(t_ms), detail_json TEXT NOT NULL)")
             db.execute(
-                """INSERT INTO trip (id, name, source, settings_json, status, started_utc, scenario, hardware_json)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                """INSERT INTO trip (id, name, source, settings_json, status, started_utc, scenario, hardware_json,
+                   shipment_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (self.trip_id, scenario_name(self.scenario), "hardware" if self.scenario == "hardware" else "simulator",
                  json.dumps(asdict(self.settings)), "RUNNING", utc_now(), self.scenario,
-                 json.dumps(self.hardware_config) if self.hardware_config is not None else None),
+                 json.dumps(self.hardware_config) if self.hardware_config is not None else None,
+                 json.dumps(self.shipment, ensure_ascii=False) if self.shipment else None),
             )
 
     def write_batch(self, db, batch):
@@ -389,13 +392,14 @@ class TripWriter:
                 item = self.queue.get_nowait()
                 if item is not None:
                     batch.append(item)
+            prefix = "记录中断" if created else "行程创建失败"
             for _, reply in batch:
                 if reply is not None:
                     reply[0].set_result({
                         "ok": False,
                         "unavailable": True,
                         "outcome_unknown": False,
-                        "message": f"记录中断：{error}",
+                        "message": f"{prefix}：{error}",
                     })
             if created:
                 try:

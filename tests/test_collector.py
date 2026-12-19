@@ -246,3 +246,107 @@ class CollectorTest(unittest.TestCase):
         archive.rmdir()
         self.assertTrue(self.command("shipper", "end", trip_id=trip_id)["archive_ready"])
         self.check_archive(trip_id, [], [])
+
+    def test_start_waits_for_first_frame_commit_and_shares_result_across_paths(self):
+        from blackbox.engine import Settings
+        from blackbox.storage import TripWriter
+
+        # 1. 500 ms 攒批档下，阻塞首帧提交时 start 不得提前返回；释放后首帧已持久化且无需额外 tick
+        for window_ms in (100, 500):
+            with self.subTest(commit_window_ms=window_ms), TemporaryDirectory(prefix="bb-start-") as td:
+                root = Path(td)
+                collector = Collector(root, commit_window_ms=window_ms)
+                try:
+                    for i in range(10):
+                        collector.tick(100.0 + i * 0.02)
+                    entered, release = Event(), Event()
+                    real_write = TripWriter.write_batch
+
+                    def slow_first_write(writer, db, batch):
+                        entered.set()
+                        self.assertTrue(release.wait(5))
+                        return real_write(writer, db, batch)
+
+                    trip_id = f"TR-{uuid4().hex}"
+                    first_reply = Future()
+                    dup_reply = Future()
+                    cmd = Command("start", "shipper", trip_id, Settings(), "manual")
+                    with patch.object(TripWriter, "write_batch", slow_first_write):
+                        collector.commands.put_nowait((cmd, first_reply))
+                        collector.tick(100.20)
+                        self.assertTrue(entered.wait(3))
+                        # 重复 start 在首帧落盘前订阅同一共享结果
+                        collector.commands.put_nowait((cmd, dup_reply))
+                        collector.tick(100.22)
+                        self.assertFalse(first_reply.done())
+                        self.assertFalse(dup_reply.done())
+                        release.set()
+                        # 不再推进后续 tick，首帧落盘回调应直接完成两个 Future
+                        self.assertEqual(first_reply.result(timeout=3),
+                                         {"ok": True, "status": "RUNNING", "trip_id": trip_id})
+                        self.assertEqual(dup_reply.result(timeout=3),
+                                         {"ok": True, "status": "RUNNING", "trip_id": trip_id})
+                    with closing(open_readonly(trip_path(root, trip_id))) as db:
+                        self.assertGreaterEqual(db.execute("SELECT COUNT(*) FROM samples").fetchone()[0], 1)
+                    # 首帧已落盘后再次重复 start 应立即得到成功结果
+                    late_dup = Future()
+                    collector.start(cmd, late_dup, 100.24)
+                    self.assertTrue(late_dup.result(timeout=1)["ok"])
+                finally:
+                    collector.stop.set()
+                    collector.run()
+
+        # 2. 首帧事务失败时 start 明确失败且不挂起
+        with TemporaryDirectory(prefix="bb-fail-write-") as td:
+            collector = Collector(Path(td), commit_window_ms=500)
+            try:
+                for i in range(10):
+                    collector.tick(100.0 + i * 0.02)
+                reply = Future()
+                cmd = Command("start", "shipper", f"TR-{uuid4().hex}", Settings(), "manual")
+                with patch.object(TripWriter, "write_batch", side_effect=RuntimeError("首帧写盘失败")):
+                    collector.commands.put_nowait((cmd, reply))
+                    collector.tick(100.20)
+                    res = reply.result(timeout=3)
+                self.assertFalse(res["ok"])
+                self.assertIn("首帧写盘失败", res["message"])
+            finally:
+                collector.stop.set()
+                collector.run()
+
+        # 3. 建库 publish 失败（即便早于 tick 0 sample）时 start 明确失败
+        with TemporaryDirectory(prefix="bb-fail-pub-") as td:
+            collector = Collector(Path(td))
+            try:
+                for i in range(10):
+                    collector.tick(100.0 + i * 0.02)
+                reply = Future()
+                cmd = Command("start", "shipper", f"TR-{uuid4().hex}", Settings(), "manual")
+                with patch.object(TripWriter, "publish", side_effect=OSError("磁盘只读")):
+                    collector.commands.put_nowait((cmd, reply))
+                    collector.tick(100.20)
+                    res = reply.result(timeout=3)
+                self.assertFalse(res["ok"])
+                self.assertIn("行程创建失败", res["message"])
+            finally:
+                collector.stop.set()
+                collector.run()
+
+        # 4. 首帧采样在入队前抛异常时，start Future 必须释放而非挂起
+        with TemporaryDirectory(prefix="bb-fail-sample-") as td:
+            collector = Collector(Path(td))
+            try:
+                for i in range(10):
+                    collector.tick(100.0 + i * 0.02)
+                reply = Future()
+                cmd = Command("start", "shipper", f"TR-{uuid4().hex}", Settings(), "manual")
+                with patch("blackbox.engine.TripMonitor.feed_update", side_effect=RuntimeError("首帧计算异常")):
+                    collector.commands.put_nowait((cmd, reply))
+                    with self.assertRaisesRegex(RuntimeError, "首帧计算异常"):
+                        collector.tick(100.20)
+                res = reply.result(timeout=1)
+                self.assertFalse(res["ok"])
+                self.assertIn("采样中断", res["message"])
+            finally:
+                collector.stop.set()
+                collector.run()
