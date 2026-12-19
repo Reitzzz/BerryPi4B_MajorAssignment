@@ -456,6 +456,158 @@ def check_cloud_mode(browser, errors):
         expect(page.locator("#actions")).to_contain_text("已暂停远程审批")
         page.click("#close")
         page.close()
+
+        # 验证钉钉群聊/卡片需认证深链接 ?trip=...&event=... 及恶意/错密码安全处理
+        deep = browser.new_page(viewport={"width": 1280, "height": 800})
+        deep.set_default_timeout(6000)
+        deep.on("pageerror", lambda error: errors.append(f"cloud-deep: {error}"))
+        # 无关查询键 ?foo_trip=1 不得误判为深链接并自动弹出登录框
+        deep.goto(f"{cloud.base_url}/?foo_trip=1")
+        expect(deep.locator("#clock")).to_have_text("00:07.20")
+        expect(deep.locator("#login")).to_have_count(0)
+        deep.goto(f"{cloud.base_url}/?trip={tid}&event=1")
+        expect(deep.locator("#login")).to_be_visible()
+        deep.select_option("select[name=actor]", "receiver_a")
+        deep.fill("input[name=password]", "wrong-pass")
+        deep.click("#login button")
+        expect(deep.locator("#login")).to_be_visible()
+        deep.fill("input[name=password]", cloud.passwords["receiver_a"])
+        deep.click("#login button")
+        expect(deep.locator(".tripid")).to_contain_text(tid[:11])
+
+        # 云端缺采样（!trip.latest）但元数据与事件已同步且在线新鲜时，收货人仍应可执行远程审批
+        if deep.locator("#drawer").is_visible():
+            deep.click("#close")
+        tid_no_samples_approve = "TR-" + "f8" * 16
+        cloud.store.sync_trip("pi4b-01", {
+            "trip": {
+                "id": tid_no_samples_approve, "name": "缺采样远程审批", "source": "simulator",
+                "settings_json": _json.dumps({"receiver_id": "receiver_a", "shock_g": 1.8, "request_ttl_ms": 300000}),
+                "status": "RUNNING", "started_utc": "2026-12-18T12:00:00+00:00",
+                "last_t_ms": 4000, "scenario": "manual", "sign_requested": 1, "request_ms": 1000, "risk_ms": None,
+                "shipment_json": _json.dumps({"task": "CLOUD-APPROVE-NO-SAMPLES", "instrument": "天平", "notes": ""}),
+            },
+            "events": [{
+                "id": 1, "t_ms": 1000, "kind": "SIGN_REQUEST", "level": "INFO",
+                "detail": "现场申请签收", "parent1": None, "parent2": None,
+                "peak_g": None, "peak_ms": None,
+            }],
+            "diagnostics": [], "events_complete": True,
+        })
+        old_timeout = cloud.store.online_timeout_s
+        cloud.store.online_timeout_s = 10.0
+        try:
+            cloud.store.heartbeat("pi4b-01", {
+                "mode": "simulator", "collector_available": True, "lid_closed": True,
+                "monitoring": {
+                    "trip_id": tid_no_samples_approve, "scenario": "manual",
+                    "t_ms": 4000, "request_ms": 1000, "risk_ms": None,
+                    "grant_remaining_ms": 0, "reference_samples": 10, "baseline_c": 22.0,
+                    "baseline_samples": 3, "tilt_elapsed_ms": 0, "peak_g": 1.0,
+                    "sensors": {
+                        "imu": {"state": "online", "last_ms": 4000},
+                        "temperature": {"state": "online", "last_ms": 4000},
+                        "lid": {"state": "online", "last_ms": 4000},
+                        "button": {"state": "online", "last_ms": 4000},
+                    },
+                },
+            })
+            deep.click("#sim")
+            expect(deep.locator("#operating")).to_contain_text("采样补传中（审批依据已就绪）")
+            expect(deep.locator("#grant")).to_be_enabled()
+            expect(deep.locator("#reject")).to_be_enabled()
+            deep.click("#close")
+        finally:
+            cloud.store.online_timeout_s = old_timeout
+
+        # 无采样（PENDING_SAMPLES）深链接：?trip=...&event=1 直接打开事件详情并禁用定位，样本补齐后自动启用
+        tid_deep_pending = "TR-" + "de" * 16
+        cloud.store.sync_trip("pi4b-01", {
+            "trip": {
+                "id": tid_deep_pending, "name": "深链接无采样", "source": "simulator",
+                "settings_json": _json.dumps({"receiver_id": "receiver_a", "shock_g": 1.8}),
+                "status": "RUNNING", "started_utc": "2026-12-18T12:00:00+00:00",
+                "last_t_ms": 200, "scenario": "manual",
+                "shipment_json": _json.dumps({"task": "DEEP-PENDING", "instrument": "天平", "notes": ""}),
+            },
+            "events": [{
+                "id": 1, "t_ms": 100, "kind": "SHOCK", "level": "WARN",
+                "detail": "合加速度超过 1.80 g", "parent1": None, "parent2": None,
+                "peak_g": 2.6, "peak_ms": 100,
+            }],
+            "diagnostics": [],
+        })
+        deep.goto(f"{cloud.base_url}/?trip={tid_deep_pending}")
+        expect(deep.locator("#drawer")).to_be_visible()
+        expect(deep.locator("#dtitle")).to_have_text("行程信息")
+        expect(deep.locator("#detail")).to_contain_text("已同步风险摘要")
+
+        deep.goto(f"{cloud.base_url}/?trip={tid_deep_pending}&event=1")
+        expect(deep.locator("#drawer")).to_be_visible()
+        expect(deep.locator("#detail")).to_contain_text("关联采样补传中")
+        expect(deep.locator("#locate")).to_be_disabled()
+        expect(deep.locator("#toPeak")).to_be_disabled()
+        # 第一批仅上传 0 ms：主界面退出 PENDING_SAMPLES，但 100 ms 关联事件帧未到，定位仍禁用
+        cloud.store.sync_samples("pi4b-01", {
+            "trip_id": tid_deep_pending,
+            "samples": [
+                [0, 0.0, 0.0, 1.0, 22.0, 0, 0, None, 1.0, 0.0, 0.0, None, "ARMED", "GREEN", 0],
+            ],
+        })
+        expect(deep.locator("#play")).to_be_enabled(timeout=5000)
+        expect(deep.locator("#locate")).to_be_disabled()
+        expect(deep.locator("#toPeak")).to_be_disabled()
+        # 第二批上传 100 ms、200 ms：深链接在不手动刷新下自动恢复定位与峰值按钮
+        cloud.store.sync_samples("pi4b-01", {
+            "trip_id": tid_deep_pending,
+            "samples": [
+                [100, 0.0, 0.0, 2.6, 22.0, 0, 0, None, 2.6, 0.0, 0.0, None, "ARMED", "YELLOW", 0],
+                [200, 0.0, 0.0, 1.0, 22.0, 0, 0, None, 1.0, 0.0, 0.0, None, "ARMED", "YELLOW", 0],
+            ],
+        })
+        expect(deep.locator("#locate")).to_be_enabled(timeout=5000)
+        expect(deep.locator("#toPeak")).to_be_enabled(timeout=5000)
+
+        # 终态行程采样已追平但事件帧永久缺失时，应明确提示缺失并停止轮询
+        tid_perm_miss = "TR-" + "df" * 16
+        cloud.store.sync_trip("pi4b-01", {
+            "trip": {
+                "id": tid_perm_miss, "name": "永久缺帧", "source": "simulator",
+                "settings_json": _json.dumps({"receiver_id": "receiver_a", "shock_g": 1.8}),
+                "status": "COMPLETED", "started_utc": "2026-12-18T12:00:00+00:00",
+                "last_t_ms": 200, "scenario": "manual",
+                "shipment_json": _json.dumps({"task": "PERM-MISS", "instrument": "天平", "notes": ""}),
+            },
+            "events": [{
+                "id": 1, "t_ms": 100, "kind": "SHOCK", "level": "WARN",
+                "detail": "合加速度超过 1.80 g", "parent1": None, "parent2": None,
+                "peak_g": 2.6, "peak_ms": 100,
+            }],
+            "diagnostics": [],
+        })
+        cloud.store.sync_samples("pi4b-01", {
+            "trip_id": tid_perm_miss,
+            "samples": [
+                [0, 0.0, 0.0, 1.0, 22.0, 0, 0, None, 1.0, 0.0, 0.0, None, "ARMED", "GREEN", 0],
+                [200, 0.0, 0.0, 1.0, 22.0, 0, 0, None, 1.0, 0.0, 0.0, None, "ARMED", "GREEN", 0],
+            ],
+        })
+        perm_reqs = []
+        deep.on("request", lambda req: perm_reqs.append(req.url) if f"/api/trips/{tid_perm_miss}/" in req.url else None)
+        deep.goto(f"{cloud.base_url}/?trip={tid_perm_miss}&event=1")
+        expect(deep.locator("#detail")).to_contain_text("采样帧缺失")
+        expect(deep.locator("#locate")).to_be_disabled()
+        deep.wait_for_timeout(150)
+        perm_reqs.clear()
+        deep.wait_for_timeout(1400)
+        assert not perm_reqs, f"终态永久缺帧不应继续轮询：{perm_reqs}"
+
+        # 不存在的行程与非法/XSS 深链接参数均安全停留在默认公开样例
+        deep.goto(f"{cloud.base_url}/?trip=TR-{'00' * 16}")
+        expect(deep.locator(".tripid")).to_contain_text("DEMO-24")
+        deep.goto(f"{cloud.base_url}/?trip=%3Cscript%3Ealert(1)%3C/script%3E&event=notnum")
+        expect(deep.locator(".tripid")).to_contain_text("DEMO-24")
+        deep.close()
     finally:
         cloud.doCleanups()
 
