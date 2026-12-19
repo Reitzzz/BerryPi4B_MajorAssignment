@@ -15,6 +15,7 @@ from time import monotonic
 from .accounts import Accounts
 from .control import REQUEST_TIMEOUT, Command, Rejected, socket_path, unix_server
 from .engine import DebouncedSwitch, Frame, Settings, TripMonitor
+from .experiment import Experiment
 from .inputs import DEMO_SCENARIO, UPRIGHT, value_at
 from .monitoring import Monitoring
 from .storage import (
@@ -73,9 +74,11 @@ class ActiveTrip:
     end_replies: list[Future] = field(default_factory=list)
     last_temp_slot: int = -1
     monitoring: Monitoring = field(init=False)
+    experiment: Experiment | None = field(init=False)
 
     def __post_init__(self):
         self.monitoring = Monitoring(self.monitor.cfg)
+        self.experiment = Experiment() if self.command.scenario == "experiment" else None
 
     def progress(self):
         monitor = self.monitor
@@ -142,7 +145,11 @@ class Collector:
         if self.archive_retries:
             # 归档重试会占满 4B 的 CPU 与 SD 卡带宽，与实时落盘同时跑不划算。
             raise Rejected("正在归档历史行程，请稍后再开始运输")
-        path = trip_path(self.data_dir, command.trip_id)
+        formal = trip_path(self.data_dir, command.trip_id)
+        lab = trip_path(self.data_dir / "experiments", command.trip_id)
+        path, other = (lab, formal) if command.scenario == "experiment" else (formal, lab)
+        if other.exists():
+            raise Rejected("该行程编号已用于不同的发运配置")
         if path.exists():
             trip = load_trip_metadata(path)
             if scenario_from_trip(trip) != command.scenario or command.settings != settings_from_trip(trip):
@@ -177,6 +184,8 @@ class Collector:
             self.archive_retries[command.trip_id][1].append(reply)
             return
         path = trip_path(self.data_dir, command.trip_id)
+        if not path.exists() and self.mode == "simulator":
+            path = trip_path(self.data_dir / "experiments", command.trip_id)
         if path.exists():
             trip = load_trip_metadata(path)
             archive = path.parent / "evidence.zip"
@@ -229,11 +238,13 @@ class Collector:
                       self.preflight.value is False and self.preflight.candidate is False}
             active = self.active
             if (active is not None and not active.writer.stopping.is_set()
-                    and command.actor in ("shipper", active.monitor.cfg.receiver_id)):
+                    and (command.actor == "shipper" or
+                         (active.experiment is None and command.actor == active.monitor.cfg.receiver_id))):
                 result["monitoring"] = active.progress()
+                result["monitoring"]["scenario"] = active.command.scenario
             reply.set_result(result)
             return None
-        if self.mode == "hardware" and command.action in ("set_lid", "press_button"):
+        if self.mode == "hardware" and command.action in ("set_lid", "press_button", "inject"):
             raise Rejected("硬件模式不接受模拟箱盖或按钮命令")
         if command.action == "start":
             self.start(command, reply, now)
@@ -251,6 +262,13 @@ class Collector:
             raise Rejected("当前没有行程")
         if command.trip_id != self.active.trip_id or self.active.writer.stopping.is_set():
             raise Rejected("该行程已切换或正在结案")
+        if command.action == "inject":
+            if self.active.experiment is None or command.actor != "shipper":
+                raise Rejected("只能由发运人向隔离实验注入输入")
+            self.active.experiment.inject(command.stimulus)
+            return None, reply
+        if self.active.experiment is not None:
+            raise Rejected("隔离实验仅接受实验输入")
         if command.action == "grant":
             return command.actor, reply
         if self.active.command.scenario == "demo":
@@ -350,6 +368,11 @@ class Collector:
                 accel, lid_open, button, diagnostics = reading
                 temp, temperature_diagnostics = self.hardware.input.temperature.take(now, active.started_at)
                 diagnostics = diagnostics | temperature_diagnostics
+            elif active.experiment is not None:
+                slot = t_ms // 1000
+                accel, temp, lid_open, diagnostics = active.experiment.sample(t_ms, slot != active.last_temp_slot)
+                active.last_temp_slot = slot
+                button = False
             else:
                 accel, temp, lid_open = UPRIGHT, 22.0, self.lid_open
                 button = now < self.button_until
@@ -366,7 +389,9 @@ class Collector:
             total, angle, delta = update.sample[8:11]
             active.monitoring.observe(t_ms, total, angle, temp, delta, lid_open, button, diagnostics)
             reply = None
-            if future is not None:
+            if future is not None and actor is None:
+                reply = future, {"ok": True, "t_ms": t_ms}
+            elif future is not None:
                 grant = next(event for event in update.new_events if event["kind"] in ("GRANT", "GRANT_DENIED"))
                 reply = future, {"ok": grant["kind"] == "GRANT", "message": grant["detail"]}
             record = Record(update, monitor.baseline, monitor.reference, monitor.sign_requested, monitor.grant_end, diagnostics)
@@ -465,6 +490,7 @@ def main():
     path = socket_path(data_dir)
     with own_data_dir(data_dir), ExitStack() as resources:
         recover_interrupted(data_dir)
+        recover_interrupted(data_dir / "experiments")
         path.parent.mkdir(mode=0o700, exist_ok=True)
         if path.parent.stat().st_mode & 0o077:
             parser.exit(1, "控制目录必须仅允许运行用户访问。\n")

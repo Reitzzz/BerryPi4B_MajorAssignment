@@ -128,7 +128,8 @@ class HardwareCollectorTest(unittest.TestCase):
         self.assertEqual(self.command("status", "visitor").result()["mode"], "hardware")
         for action in ("press_button", "set_lid"):
             self.assertFalse(self.command(action, lid_open=True).result()["ok"])
-        for scenario in ("manual", "demo"):
+        self.assertFalse(self.command("inject", stimulus="tilt").result()["ok"])
+        for scenario in ("manual", "demo", "experiment"):
             response = self.command("start", trip_id=f"TR-{uuid4().hex}", settings=Settings(), scenario=scenario)
             self.assertFalse(response.result(timeout=1)["ok"])
         simulator = Collector(self.data_dir)

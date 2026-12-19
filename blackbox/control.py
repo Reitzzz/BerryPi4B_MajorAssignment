@@ -5,6 +5,7 @@ import socket
 from socketserver import StreamRequestHandler, TCPServer, ThreadingMixIn
 
 from .engine import Settings
+from .experiment import DURATIONS
 from .storage import TRIP_ID
 
 
@@ -13,6 +14,7 @@ REQUEST_TIMEOUT = 15
 FIELDS = {
     "status": (set(), False),
     "self_check": (set(), False),
+    "inject": ({"trip_id", "stimulus"}, True),
     "start": ({"trip_id", "receiver_id", "scenario", "thresholds"}, True),
     "end": ({"trip_id"}, True),
     "grant": ({"trip_id"}, True),
@@ -33,6 +35,7 @@ class Command:
     settings: Settings | None = None
     scenario: str = "manual"
     lid_open: bool | None = None
+    stimulus: str | None = None
 
 
 def checked_thresholds(thresholds):
@@ -72,12 +75,17 @@ def decode_request(raw, accounts):
         if raw["receiver_id"] != "receiver_a":
             raise Rejected("请选择预设收货人")
         scenario = raw["scenario"]
-        if scenario not in ("manual", "demo", "hardware"):
+        if scenario not in ("manual", "demo", "hardware", "experiment"):
             raise Rejected("未知输入方式")
         thresholds = checked_thresholds(raw["thresholds"])
         settings = Settings(receiver_id=raw["receiver_id"], **thresholds)
         return Command(action, actor, trip_id, settings, scenario)
 
+    if action == "inject":
+        kind = raw["stimulus"]
+        if not isinstance(kind, str) or kind not in DURATIONS:
+            raise Rejected("未知实验输入")
+        return Command(action, actor, trip_id, stimulus=kind)
     if action == "set_lid":
         if type(raw["open"]) is not bool:
             raise Rejected("箱盖状态须为布尔值")
