@@ -1,0 +1,23 @@
+# 独立 HTTPS 子域名反向代理示例（Caddy 2）
+# 部署前请将 blackbox.example.com 替换为已授权的独立子域名，严禁将真实域名或密钥提交到仓库。
+
+blackbox.example.com {
+    encode zstd gzip
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "same-origin"
+    }
+
+    # 限制归档上传体积上限（与 blackbox.cloud.MAX_ARCHIVE_BYTES = 128 MiB 精确对齐）
+    request_body {
+        max_size 134217728
+    }
+
+    reverse_proxy 127.0.0.1:8503 {
+        header_up X-Forwarded-Proto {scheme}
+        header_up X-Real-IP {remote_host}
+    }
+}

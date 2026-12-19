@@ -1,0 +1,27 @@
+[Unit]
+Description=BLACKBOX / 01 Edge-to-Cloud Resumable Sync Client
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 部署前请将 User/Group 与 /opt/blackbox 替换为实际运行采集进程的本地用户与项目路径
+User=blackbox
+Group=blackbox
+WorkingDirectory=/opt/blackbox
+# 在该文件中设置 BLACKBOX_EDGE_SECRET=<与云端一致的共享密钥>，权限 0600，切勿入库
+EnvironmentFile=/etc/blackbox/edge-sync.env
+ExecStart=/opt/blackbox/.venv/bin/python -X utf8 -m blackbox.edge_sync \
+    --data-dir /opt/blackbox/data \
+    --cloud-url https://blackbox.example.com \
+    --device-id pi4b-01 \
+    --batch-size 250 \
+    --interval 1.0
+Restart=always
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
