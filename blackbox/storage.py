@@ -2,7 +2,6 @@ from concurrent.futures import Future
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
-from functools import lru_cache
 import json
 import logging
 import os
@@ -89,12 +88,6 @@ def history_revision(path):
         else:
             revision.append((stat.st_ino, stat.st_size, stat.st_mtime_ns))
     return tuple(revision)
-
-
-@lru_cache(maxsize=256)
-def history_event_counts(path, revision):
-    with closing(open_readonly(path)) as db:
-        return db.execute("SELECT kind, COUNT(*) AS count FROM events GROUP BY kind ORDER BY kind").fetchall()
 
 
 SHIPMENT_LIMITS = {"task": 64, "instrument": 96, "notes": 256}
