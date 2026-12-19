@@ -612,6 +612,396 @@ def check_cloud_mode(browser, errors):
         cloud.doCleanups()
 
 
+def check_offline_verify(browser, server, errors):
+    """在真实浏览器断网模式下验证 /verify 对原包、篡改、不信任与畸形 ZIP 的本地离线验真与零上传行为。"""
+    import base64
+    import json
+    import zipfile
+    from tempfile import TemporaryDirectory
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from blackbox.verify import CHAIN_NAME, KEY_DIR_NAME, MANIFEST_NAME, PUBLIC_KEY_FILE, SIGNATURE_NAME
+
+    # 从已有已完成行程里取一个带事件的 evidence.zip（在 run() 中已跑过完整行程）
+    data_dir = server.app.state.data_dir
+    trips_root = data_dir / "trips"
+    archive = next(p for p in trips_root.glob("TR-*/evidence.zip"))
+    pub_path = data_dir / KEY_DIR_NAME / PUBLIC_KEY_FILE
+    pub_pem = pub_path.read_text(encoding="utf-8")
+    other_pem = Ed25519PrivateKey.generate().public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+    ).decode("ascii")
+
+    def repack(dst, mutator):
+        with zipfile.ZipFile(archive, "r") as zin:
+            items = {n: zin.read(n) for n in zin.namelist()}
+        mutator(items)
+        with zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            for n, d in items.items():
+                zout.writestr(n, d)
+
+    with TemporaryDirectory(prefix="bb-offv-") as tmp:
+        tmp_dir = Path(tmp)
+        z_missing = tmp_dir / "missing.zip"
+        repack(z_missing, lambda m: m.pop("report.html"))
+
+        z_mod = tmp_dir / "modified.zip"
+        repack(z_mod, lambda m: m.__setitem__(
+            "events.csv", m["events.csv"].decode("utf-8-sig").replace("OPEN_OK", "OPEN_UNAUTH", 1).encode("utf-8-sig")
+            if "OPEN_OK" in m["events.csv"].decode("utf-8-sig")
+            else m["events.csv"] + b"999,99999,SHOCK,WARN,fake,,,,\n"
+        ))
+
+        z_badsig = tmp_dir / "badsig.zip"
+        def flip_sig(m):
+            doc = json.loads(m[SIGNATURE_NAME].decode("utf-8"))
+            raw = bytearray(base64.b64decode(doc["signature_b64"]))
+            raw[0] ^= 0x01
+            doc["signature_b64"] = base64.b64encode(bytes(raw)).decode("ascii")
+            m[SIGNATURE_NAME] = json.dumps(doc).encode("utf-8")
+        repack(z_badsig, flip_sig)
+
+        z_legacy = tmp_dir / "legacy.zip"
+        repack(z_legacy, lambda m: [m.pop(k, None) for k in (MANIFEST_NAME, SIGNATURE_NAME, CHAIN_NAME, "report.html")])
+
+        ctx = browser.new_context(viewport={"width": 1280, "height": 900})
+        page = ctx.new_page()
+        page.set_default_timeout(6000)
+        page.on("pageerror", lambda err: errors.append(f"verify: {err}"))
+        page.goto(f"http://127.0.0.1:{server.port}/verify")
+        expect(page.locator("h1")).to_contain_text("离线验真")
+
+        # 真正断开浏览器网络并监控零上传
+        ctx.set_offline(True)
+        offline_reqs = []
+        page.on("request", lambda req: offline_reqs.append(req.url))
+
+        # 1. 原包 + 正确预信任公钥：三项全通过且开放沙箱 + 严格离线 CSP 预览
+        page.fill("#keyText", pub_pem)
+        page.set_input_files("#zipInput", str(archive))
+        expect(page.locator("#overall")).to_contain_text("验真通过（PASS）")
+        expect(page.locator("#cardSig .pill")).to_have_text("通过")
+        expect(page.locator("#cardMembers .pill")).to_have_text("通过")
+        expect(page.locator("#cardChain .pill")).to_have_text("通过")
+        expect(page.locator("#previewWrap")).to_be_visible()
+        srcdoc = page.locator("#reportFrame").get_attribute("srcdoc") or ""
+        assert "Content-Security-Policy" in srcdoc and "default-src 'none'" in srcdoc
+
+        # 2. 缺件（缺 report.html）：验真失败且不开放预览
+        page.set_input_files("#zipInput", str(z_missing))
+        expect(page.locator("#overall")).to_contain_text("验真未通过（FAIL）")
+        expect(page.locator("#cardSig .pill")).to_have_text("通过")
+        expect(page.locator("#cardMembers .pill")).to_have_text("失败")
+        expect(page.locator("#previewWrap")).to_be_hidden()
+
+        # 3. 改行（篡改 events.csv）：验真失败且不开放预览
+        page.set_input_files("#zipInput", str(z_mod))
+        expect(page.locator("#overall")).to_contain_text("验真未通过（FAIL）")
+        expect(page.locator("#cardMembers .pill")).to_have_text("失败")
+        expect(page.locator("#cardChain .pill")).to_have_text("失败")
+        expect(page.locator("#previewWrap")).to_be_hidden()
+
+        # 4. 替换公钥：验真失败且不开放预览
+        page.fill("#keyText", other_pem)
+        page.set_input_files("#zipInput", str(archive))
+        expect(page.locator("#overall")).to_contain_text("验真未通过（FAIL）")
+        expect(page.locator("#cardSig .pill")).to_have_text("公钥不匹配")
+        expect(page.locator("#cardMembers .pill")).to_have_text("通过")
+        expect(page.locator("#cardChain .pill")).to_have_text("通过")
+        expect(page.locator("#previewWrap")).to_be_hidden()
+
+        # 5. 签名错误：验真失败且不开放预览
+        page.fill("#keyText", pub_pem)
+        page.set_input_files("#zipInput", str(z_badsig))
+        expect(page.locator("#overall")).to_contain_text("验真未通过（FAIL）")
+        expect(page.locator("#cardSig .pill")).to_have_text("失败")
+        expect(page.locator("#cardMembers .pill")).to_have_text("通过")
+        expect(page.locator("#cardChain .pill")).to_have_text("通过")
+        expect(page.locator("#previewWrap")).to_be_hidden()
+
+        # 6. 历史无签名包：明确标示未签名且不开放预览
+        page.set_input_files("#zipInput", str(z_legacy))
+        expect(page.locator("#overall")).to_contain_text("历史无签名证据包")
+        expect(page.locator("#cardSig .pill")).to_have_text("历史无签名包")
+        expect(page.locator("#cardMembers .pill")).to_have_text("不可用")
+        expect(page.locator("#cardChain .pill")).to_have_text("不可用")
+        expect(page.locator("#previewWrap")).to_be_hidden()
+
+        # 7. 篡改 report.html（注入外部资源）：验真失败且绝不注入预览 iframe
+        z_report = tmp_dir / "tampered_report.zip"
+        def tamper_report(m):
+            html = m["report.html"].decode("utf-8")
+            marker = '<img src="https://evil.example/track.png">'
+            html = html.replace("</body>", marker + "</body>", 1) if "</body>" in html else html + marker
+            m["report.html"] = html.encode("utf-8")
+        repack(z_report, tamper_report)
+        page.set_input_files("#zipInput", str(z_report))
+        expect(page.locator("#overall")).to_contain_text("验真未通过（FAIL）")
+        expect(page.locator("#cardMembers .pill")).to_have_text("失败")
+        expect(page.locator("#previewWrap")).to_be_hidden()
+        assert (page.locator("#reportFrame").get_attribute("srcdoc") or "") == ""
+
+        # 8. 压缩炸弹 ZIP：浏览器端在解压前按体积/压缩比拦截
+        z_bomb = tmp_dir / "bomb.zip"
+        with zipfile.ZipFile(z_bomb, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as bz:
+            bz.writestr("zeros.bin", b"\x00" * (2 * 1024 * 1024))
+        page.set_input_files("#zipInput", str(z_bomb))
+        expect(page.locator("#overall")).to_contain_text("验真未通过（FAIL）")
+        expect(page.locator("#cardMembers")).to_contain_text("压缩比异常")
+        expect(page.locator("#previewWrap")).to_be_hidden()
+
+        # 9. 低阶/恒等 Ed25519 公钥：浏览器端必须拒绝并禁止预览
+        page.fill("#keyText", "01" + "00" * 31)
+        page.set_input_files("#zipInput", str(archive))
+        expect(page.locator("#overall")).to_contain_text("验真未通过（FAIL）")
+        expect(page.locator("#cardSig .pill")).to_have_text("公钥格式无效")
+        expect(page.locator("#previewWrap")).to_be_hidden()
+
+        # 10. 非法成员路径 ZIP：浏览器端拒绝
+        page.fill("#keyText", pub_pem)
+        z_trav = tmp_dir / "traversal.zip"
+        with zipfile.ZipFile(z_trav, "w", compression=zipfile.ZIP_DEFLATED) as tz:
+            tz.writestr("../evil.txt", b"x")
+        page.set_input_files("#zipInput", str(z_trav))
+        expect(page.locator("#overall")).to_contain_text("验真未通过（FAIL）")
+        expect(page.locator("#cardMembers")).to_contain_text("非法成员路径")
+        expect(page.locator("#previewWrap")).to_be_hidden()
+
+        # 11. ZIP64 成员重新打包的原包：恢复正确公钥后仍通过验真并允许 CSP 预览
+        z_zip64 = tmp_dir / "zip64.zip"
+        with zipfile.ZipFile(archive, "r") as zin, zipfile.ZipFile(z_zip64, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            for name in zin.namelist():
+                with zin.open(name) as src, zout.open(name, "w", force_zip64=True) as dst:
+                    dst.write(src.read())
+        page.fill("#keyText", pub_pem)
+        page.set_input_files("#zipInput", str(z_zip64))
+        expect(page.locator("#overall")).to_contain_text("验真通过（PASS）")
+        expect(page.locator("#previewWrap")).to_be_visible()
+
+        # 12. (#13) 缺失 manifest_sha256（即使未填公钥也报 INVALID）、非法 chain_file / 数组 chainDoc、越界 ZIP64 安全拒绝
+        z_no_msha = tmp_dir / "no_msha.zip"
+        def strip_msha(m):
+            doc = json.loads(m[SIGNATURE_NAME].decode("utf-8"))
+            doc.pop("manifest_sha256", None)
+            m[SIGNATURE_NAME] = json.dumps(doc).encode("utf-8")
+        repack(z_no_msha, strip_msha)
+        page.fill("#keyText", "")
+        # 手动改动公钥后必须立即清除旧 PASS 与预览
+        expect(page.locator("#previewWrap")).to_be_hidden()
+        expect(page.locator("#overall")).not_to_contain_text("验真通过")
+        page.set_input_files("#zipInput", str(z_no_msha))
+        expect(page.locator("#overall")).to_contain_text("验真未通过（FAIL）")
+        expect(page.locator("#cardSig .pill")).to_have_text("失败")
+        expect(page.locator("#previewWrap")).to_be_hidden()
+
+        z_bad_chain = tmp_dir / "bad_chain.zip"
+        def empty_chain_file(m):
+            doc = json.loads(m[MANIFEST_NAME].decode("utf-8"))
+            doc["chain_file"] = ""
+            m[MANIFEST_NAME] = json.dumps(doc).encode("utf-8")
+        repack(z_bad_chain, empty_chain_file)
+        page.fill("#keyText", pub_pem)
+        page.set_input_files("#zipInput", str(z_bad_chain))
+        expect(page.locator("#cardChain .pill")).to_have_text("失败")
+
+        z_arr_chain = tmp_dir / "arr_chain.zip"
+        repack(z_arr_chain, lambda m: m.__setitem__(CHAIN_NAME, b"[]"))
+        page.set_input_files("#zipInput", str(z_arr_chain))
+        expect(page.locator("#cardChain .pill")).to_have_text("失败")
+
+        z_bad_z64 = tmp_dir / "bad_zip64.zip"
+        z64_raw = bytearray(z_zip64.read_bytes())
+        eocd_pos = z64_raw.rfind(b"PK\x05\x06")
+        assert eocd_pos > 0
+        # 在 EOCD 前注入一个 ZIP64 EOCD Locator，使其 64 位偏移高 32 位为 0x00200000（超出 Number.MAX_SAFE_INTEGER）
+        bad_locator = (
+            b"PK\x06\x07"
+            + (0).to_bytes(4, "little")
+            + (0).to_bytes(4, "little")
+            + (0x00200000).to_bytes(4, "little")
+            + (1).to_bytes(4, "little")
+        )
+        z_bad_z64.write_bytes(bytes(z64_raw[:eocd_pos]) + bad_locator + bytes(z64_raw[eocd_pos:]))
+        page.set_input_files("#zipInput", str(z_bad_z64))
+        expect(page.locator("#overall")).to_contain_text("验真未通过（FAIL）")
+        expect(page.locator("#cardMembers")).to_contain_text("超出安全整数范围")
+
+        # 清空文件选择后必须立即清除旧 PASS 与预览
+        page.set_input_files("#zipInput", str(archive))
+        expect(page.locator("#overall")).to_contain_text("验真通过（PASS）")
+        expect(page.locator("#previewWrap")).to_be_visible()
+        page.set_input_files("#zipInput", [])
+        expect(page.locator("#previewWrap")).to_be_hidden()
+        expect(page.locator("#overall")).not_to_contain_text("验真通过")
+
+        # 13. (P0 #18) 确定性并发竞态与文件读取异常测试（可控 Promise 门控 File.prototype.arrayBuffer / text）
+        other_pub_path = tmp_dir / "other.pub"
+        other_pub_path.write_text(other_pem, encoding="utf-8")
+        page.evaluate("""() => {
+            window.__origAB = File.prototype.arrayBuffer;
+            window.__origText = File.prototype.text;
+            window.__abGates = new Map();
+            window.__textGates = new Map();
+            window.__failAB = null;
+            window.__failText = null;
+            File.prototype.arrayBuffer = function() {
+                if (window.__failAB && this.name === window.__failAB) {
+                    return Promise.reject(new DOMException("模拟读取 ZIP 失败", "NotReadableError"));
+                }
+                const orig = window.__origAB.call(this);
+                if (window.__abGates.has(this.name)) {
+                    const gate = window.__abGates.get(this.name);
+                    window.__abGates.delete(this.name);
+                    return gate.promise.then(() => orig);
+                }
+                return orig;
+            };
+            File.prototype.text = function() {
+                if (window.__failText && this.name === window.__failText) {
+                    return Promise.reject(new DOMException("模拟读取公钥失败", "NotReadableError"));
+                }
+                const orig = window.__origText.call(this);
+                if (window.__textGates.has(this.name)) {
+                    const gate = window.__textGates.get(this.name);
+                    window.__textGates.delete(this.name);
+                    return gate.promise.then(() => orig);
+                }
+                return orig;
+            };
+            window.__armAB = (name) => {
+                let res, rej;
+                const promise = new Promise((r, j) => { res = r; rej = j; });
+                window.__abGates.set(name, { promise, res, rej });
+                window.__armedAB = window.__armedAB || {};
+                window.__armedAB[name] = { res, rej };
+            };
+            window.__armText = (name) => {
+                let res, rej;
+                const promise = new Promise((r, j) => { res = r; rej = j; });
+                window.__textGates.set(name, { promise, res, rej });
+                window.__armedText = window.__armedText || {};
+                window.__armedText[name] = { res, rej };
+            };
+        }""")
+
+        # 13a. 慢有效包 -> 切快无效包：慢有效包后完成绝不可把 FAIL 覆盖为 PASS 或打开预览
+        page.evaluate("() => window.__armAB('evidence.zip')")
+        page.set_input_files("#zipInput", str(archive))
+        assert page.evaluate("() => window.__abGates.size") == 0
+        expect(page.locator("#overall")).to_contain_text("正在离线验真")
+        page.set_input_files("#zipInput", str(z_badsig))
+        expect(page.locator("#overall")).to_contain_text("验真未通过（FAIL）")
+        expect(page.locator("#metaBox")).to_contain_text("badsig.zip")
+        page.evaluate("() => window.__armedAB['evidence.zip'].res()")
+        page.wait_for_timeout(200)
+        expect(page.locator("#overall")).to_contain_text("验真未通过（FAIL）")
+        expect(page.locator("#metaBox")).to_contain_text("badsig.zip")
+        expect(page.locator("#previewWrap")).to_be_hidden()
+
+        # 13b. 慢无效包 -> 切快有效包：慢无效包后完成（或后报错）绝不可把 PASS 覆盖为 FAIL
+        page.evaluate("() => window.__armAB('missing.zip')")
+        page.set_input_files("#zipInput", str(z_missing))
+        assert page.evaluate("() => window.__abGates.size") == 0
+        page.set_input_files("#zipInput", str(archive))
+        expect(page.locator("#overall")).to_contain_text("验真通过（PASS）")
+        expect(page.locator("#metaBox")).to_contain_text("evidence.zip")
+        page.evaluate("() => window.__armedAB['missing.zip'].rej(new DOMException('late-fail'))")
+        page.wait_for_timeout(200)
+        expect(page.locator("#overall")).to_contain_text("验真通过（PASS）")
+        expect(page.locator("#metaBox")).to_contain_text("evidence.zip")
+        expect(page.locator("#previewWrap")).to_be_visible()
+
+        # 13c. 连续切换公钥文件：慢旧公钥（other.pub）后完成绝不可覆盖快新公钥（device_ed25519.pub）
+        page.evaluate("() => window.__armText('other.pub')")
+        page.set_input_files("#keyInput", str(other_pub_path))
+        assert page.evaluate("() => window.__textGates.size") == 0
+        expect(page.locator("#previewWrap")).to_be_hidden()
+        page.set_input_files("#keyInput", str(pub_path))
+        expect(page.locator("#overall")).to_contain_text("验真通过（PASS）")
+        page.evaluate("() => window.__armedText['other.pub'].res()")
+        page.wait_for_timeout(200)
+        expect(page.locator("#overall")).to_contain_text("验真通过（PASS）")
+        expect(page.locator("#previewWrap")).to_be_visible()
+
+        # 13d. ZIP 读取异常与公钥读取异常：立即清除旧 PASS 与预览并展示错误，零未捕获异常
+        page.evaluate("() => { window.__failAB = 'evidence.zip'; }")
+        page.click("#runVerify")
+        expect(page.locator("#overall")).to_contain_text("读取或验真文件失败")
+        expect(page.locator("#previewWrap")).to_be_hidden()
+        page.evaluate("() => { window.__failAB = null; }")
+        page.click("#runVerify")
+        expect(page.locator("#overall")).to_contain_text("验真通过（PASS）")
+
+        page.evaluate("() => { window.__failText = 'other.pub'; }")
+        page.set_input_files("#keyInput", str(other_pub_path))
+        expect(page.locator("#overall")).to_contain_text("读取公钥文件失败")
+        expect(page.locator("#previewWrap")).to_be_hidden()
+        expect(page.locator("#keyText")).to_have_value("")
+
+        # 13e. (High 1) 新公钥读取延迟期间与读取失败后，不得回退使用旧公钥输出 PASS；手动输入可取消加载并恢复
+        page.evaluate("() => { window.__failText = null; }")
+        page.set_input_files("#keyInput", str(pub_path))
+        expect(page.locator("#overall")).to_contain_text("验真通过（PASS）")
+        expect(page.locator("#previewWrap")).to_be_visible()
+
+        # 选择新公钥并延迟读取：立即清空旧公钥、禁用手动验真，且此时切换 ZIP 不触发旧公钥 PASS
+        page.evaluate("() => window.__armText('other.pub')")
+        page.set_input_files("#keyInput", str(other_pub_path))
+        assert page.evaluate("() => window.__textGates.size") == 0
+        expect(page.locator("#keyText")).to_have_value("")
+        expect(page.locator("#runVerify")).to_be_disabled()
+        expect(page.locator("#previewWrap")).to_be_hidden()
+        page.set_input_files("#zipInput", str(z_badsig))
+        expect(page.locator("#overall")).to_contain_text("正在读取外部公钥")
+        expect(page.locator("#previewWrap")).to_be_hidden()
+        page.set_input_files("#zipInput", str(archive))
+        expect(page.locator("#overall")).to_contain_text("正在读取外部公钥")
+        expect(page.locator("#previewWrap")).to_be_hidden()
+
+        # 让新公钥读取失败后再次点击验真：仍保持读取失败，绝不回退旧公钥 PASS
+        page.evaluate("() => window.__armedText['other.pub'].rej(new DOMException('模拟新公钥失败', 'NotReadableError'))")
+        expect(page.locator("#overall")).to_contain_text("读取公钥文件失败")
+        expect(page.locator("#runVerify")).to_be_enabled()
+        page.click("#runVerify")
+        expect(page.locator("#overall")).to_contain_text("读取公钥文件失败")
+        expect(page.locator("#previewWrap")).to_be_hidden()
+
+        # 手动粘贴新公钥可取消挂起的加载任务并正常验真
+        page.set_input_files("#keyInput", [])
+        page.evaluate("() => window.__armText('other.pub')")
+        page.set_input_files("#keyInput", str(other_pub_path))
+        assert page.evaluate("() => window.__textGates.size") == 0
+        expect(page.locator("#runVerify")).to_be_disabled()
+        page.fill("#keyText", pub_pem)
+        expect(page.locator("#runVerify")).to_be_enabled()
+        page.click("#runVerify")
+        expect(page.locator("#overall")).to_contain_text("验真通过（PASS）")
+        page.evaluate("() => window.__armedText['other.pub'].res()")
+        page.wait_for_timeout(150)
+        expect(page.locator("#overall")).to_contain_text("验真通过（PASS）")
+        expect(page.locator("#keyText")).to_have_value(pub_pem)
+
+        # 离线点击“读取本机服务公钥”失败后同样使旧公钥失效，再次点击验真不得回退旧 PASS
+        offline_reqs.clear()
+        page.click("#fetchPubBtn")
+        expect(page.locator("#overall")).to_contain_text("未能读取本机服务公钥")
+        expect(page.locator("#keyText")).to_have_value("")
+        expect(page.locator("#previewWrap")).to_be_hidden()
+        page.click("#runVerify")
+        expect(page.locator("#overall")).to_contain_text("未能读取本机服务公钥")
+        expect(page.locator("#previewWrap")).to_be_hidden()
+        # 仅保留离线验真期间的请求断言（不含主动点击 fetchPubBtn 触发的失败请求）
+        offline_reqs[:] = [u for u in offline_reqs if not u.endswith("/api/device/public-key")]
+
+        page.evaluate("""() => {
+            File.prototype.arrayBuffer = window.__origAB;
+            File.prototype.text = window.__origText;
+        }""")
+
+        assert offline_reqs == [], f"离线验真期间不得发出网络请求：{offline_reqs}"
+        ctx.close()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--screens", type=Path)
@@ -626,6 +1016,7 @@ if __name__ == "__main__":
                 run(server, browser, args.screens)
                 cloud_errors = []
                 check_cloud_mode(browser, cloud_errors)
+                check_offline_verify(browser, server, cloud_errors)
                 if cloud_errors:
                     raise AssertionError(cloud_errors)
             finally:

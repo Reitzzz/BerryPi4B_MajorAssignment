@@ -126,7 +126,7 @@ class WebTests(unittest.TestCase):
 
     def test_public_site(self):
         app = create_app(None)
-        self.assertEqual({r.path for r in app.routes}, {"/", "/static", "/api/demo", "/api/mode"})
+        self.assertEqual({r.path for r in app.routes}, {"/", "/verify", "/static", "/api/demo", "/api/mode"})
         self.assertFalse(hasattr(app.state, "accounts"))
         self.assertEqual(self.fetch("mode"), {"public": False})
         self.assertEqual(self.fetch("demo")["summary"]["peak_g"], 2.2)

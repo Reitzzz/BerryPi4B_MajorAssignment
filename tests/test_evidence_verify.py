@@ -458,6 +458,103 @@ class EvidenceVerifyTests(unittest.TestCase):
             self.assertFalse(r_cf["ok"], (label, r_cf))
             self.assertEqual(r_cf["event_chain"]["status"], "INVALID", (label, r_cf))
 
+    def test_empty_event_chain_and_public_key_endpoint_boundaries(self):
+        # 1. 无事件干净行程的空事件链锚点也能通过完整验真
+        trip_id, archive, pub_path = self._run_trip("manual", inject_open=False)
+        res = verify_archive(archive, public_key=pub_path)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["event_chain"]["event_count"], 0)
+
+        # 2. Web 接口边界：/verify 匿名与公开模式均可访问；/api/device/public-key 仅发运人/收货人可读且绝不返回私钥
+        pub_srv, pub_thr, pub_base = _start_server(create_app(None))
+        try:
+            code, raw = _http(build_opener(), pub_base, "GET", "/verify")
+            self.assertEqual(code, 200)
+            self.assertIn("证据包本地离线验真", raw.decode("utf-8"))
+        finally:
+            pub_srv.should_exit = True
+            pub_thr.join(timeout=5)
+
+        collector = Collector(self.data_dir)
+        worker = Thread(target=collector.run, daemon=True)
+        worker.start()
+        srv, thr, base = _start_server(create_app(self.data_dir, collector=collector))
+        try:
+            anon = build_opener(HTTPCookieProcessor(CookieJar()))
+            self.assertEqual(_http(anon, base, "GET", "/verify")[0], 200)
+            self.assertEqual(_http(anon, base, "GET", "/api/device/public-key")[0], 401)
+
+            # visitor 禁止读取设备公钥
+            vis = build_opener(HTTPCookieProcessor(CookieJar()))
+            self.assertEqual(_http(vis, base, "POST", "/api/session", {"actor": "visitor", "password": self.passwords["visitor"]})[0], 200)
+            self.assertEqual(_http(vis, base, "GET", "/api/device/public-key")[0], 403)
+
+            # receiver_a 可读取设备公钥且不含私钥；status 包含磁盘余量字段
+            rec = build_opener(HTTPCookieProcessor(CookieJar()))
+            self.assertEqual(_http(rec, base, "POST", "/api/session", {"actor": "receiver_a", "password": self.passwords["receiver_a"]})[0], 200)
+            code, raw = _http(rec, base, "GET", "/api/device/public-key")
+            self.assertEqual(code, 200)
+            body = json.loads(raw)
+            self.assertIn("BEGIN PUBLIC KEY", body["public_key_pem"])
+            self.assertNotIn("PRIVATE KEY", body["public_key_pem"])
+            code, raw = _http(rec, base, "POST", "/api/control/status", {})
+            self.assertEqual(code, 200)
+            st = json.loads(raw)
+            self.assertIsInstance(st.get("disk_free_bytes"), int)
+            self.assertIsInstance(st.get("disk_low"), bool)
+        finally:
+            srv.should_exit = True
+            thr.join(timeout=5)
+            collector.stop.set()
+            worker.join(timeout=5)
+
+    def test_missing_sqlite_noncanonical_pubkey_and_readonly_public_key_endpoint(self):
+        # 1. 缺 trip.sqlite 时，event_chain 不得谎称已与 trip.sqlite 一致
+        _, archive, pub_path = self._run_trip("manual", inject_open=True)
+        missing_sqlite = self.root / "missing-sqlite.zip"
+        with zipfile.ZipFile(archive, "r") as zin, zipfile.ZipFile(missing_sqlite, "w") as zout:
+            for info in zin.infolist():
+                if info.filename != "trip.sqlite":
+                    zout.writestr(info, zin.read(info.filename))
+        r_no_db = verify_archive(missing_sqlite, public_key=pub_path)
+        self.assertFalse(r_no_db["ok"])
+        self.assertEqual(r_no_db["event_chain"]["status"], "INVALID")
+        self.assertIn("缺少 trip.sqlite", r_no_db["event_chain"]["message"])
+        self.assertNotIn("与 events.csv 及 trip.sqlite 一致", r_no_db["event_chain"]["message"])
+
+        # 2. 非规范 y（y >= p，如全 0xff）与非曲线点公钥绝不通过验真
+        non_canonical_y = "ff" * 32
+        r_nc = verify_archive(archive, public_key=non_canonical_y)
+        self.assertFalse(r_nc["ok"])
+        self.assertIn(r_nc["signature"]["status"], ("INVALID_KEY", "KEY_MISMATCH", "INVALID"))
+        # 非曲线点（x^2 为非二次剩余）：同样绝不通过
+        off_curve = "02" + "00" * 31
+        r_oc = verify_archive(archive, public_key=off_curve)
+        self.assertFalse(r_oc["ok"])
+        self.assertIn(r_oc["signature"]["status"], ("INVALID_KEY", "KEY_MISMATCH", "INVALID"))
+
+        # 3. GET /api/device/public-key 严格只读：未初始化返回 404 且不写盘/不生钥；损坏返回 503
+        fresh_dir = self.root / "fresh-readonly-web"
+        create_accounts(fresh_dir, self.passwords)
+        srv, thr, base = _start_server(create_app(fresh_dir))
+        try:
+            rec = build_opener(HTTPCookieProcessor(CookieJar()))
+            self.assertEqual(_http(rec, base, "POST", "/api/session", {"actor": "receiver_a", "password": self.passwords["receiver_a"]})[0], 200)
+            code, _ = _http(rec, base, "GET", "/api/device/public-key")
+            self.assertEqual(code, 404)
+            self.assertFalse((fresh_dir / "keys").exists())
+
+            # 写入损坏的公钥文件 -> 503
+            (fresh_dir / "keys").mkdir(parents=True)
+            pub_file = fresh_dir / "keys" / "device_ed25519.pub"
+            pub_file.write_text("CORRUPT-NOT-A-KEY", encoding="utf-8")
+            code_bad, _ = _http(rec, base, "GET", "/api/device/public-key")
+            self.assertEqual(code_bad, 503)
+            self.assertEqual(pub_file.read_text(encoding="utf-8"), "CORRUPT-NOT-A-KEY")
+        finally:
+            srv.should_exit = True
+            thr.join(timeout=5)
+
     def test_device_keypair_protects_existing_identity_and_recovers_missing_pub(self):
         # 1. 仅保留已有公钥、缺失私钥时，构造 Collector / ensure_device_keypair 必须报错且绝不覆盖原公钥或生成新私钥
         id_dir = self.root / "identity-protect"
