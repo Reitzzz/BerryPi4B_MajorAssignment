@@ -584,7 +584,21 @@ def mode_info(request):
     })
 
 
-def create_app(data_dir, *, collector=None, cloud=None):
+async def dingtalk_endpoint(request, handler):
+    raw = await read_body_limited(request, 65536)
+    status, body = await run_in_threadpool(handler, request.headers, raw)
+    return response(body, status)
+
+
+async def dingtalk_callback(request):
+    return await dingtalk_endpoint(request, request.app.state.dingtalk.handle_card_callback)
+
+
+async def dingtalk_query(request):
+    return await dingtalk_endpoint(request, request.app.state.dingtalk.handle_query_command)
+
+
+def create_app(data_dir, *, collector=None, cloud=None, dingtalk=None):
     async def error(request, exc):
         return response({"ok": False, "message": exc.detail}, exc.status_code)
 
@@ -601,6 +615,7 @@ def create_app(data_dir, *, collector=None, cloud=None):
         app = Starlette(routes=routes)
         app.state.data_dir = None
         app.state.cloud = None
+        app.state.dingtalk = None
         return app
     routes.extend([
         Route("/api/session", session, methods=["GET", "POST", "DELETE"]),
@@ -617,12 +632,18 @@ def create_app(data_dir, *, collector=None, cloud=None):
             Route("/api/edge/sync/archive/{trip_id}", edge_archive, methods=["POST"]),
             Route("/api/edge/commands/{cmd_id}/reply", edge_command_reply, methods=["POST"]),
         ])
+    if dingtalk is not None:
+        routes.extend([
+            Route("/api/dingtalk/callback", dingtalk_callback, methods=["POST"]),
+            Route("/api/dingtalk/query", dingtalk_query, methods=["POST"]),
+        ])
     app = Starlette(routes=routes, exception_handlers={
         HTTPException: error, sqlite3.Error: storage_error, OSError: storage_error, ValueError: storage_error})
     app.state.accounts = Accounts.load(data_dir)
     app.state.data_dir = data_dir
     app.state.collector = collector
     app.state.cloud = cloud
+    app.state.dingtalk = dingtalk
     app.state.history_lock = Lock()
     app.state.history_cache = {}
     app.state.archive_inflight_lock = Lock()

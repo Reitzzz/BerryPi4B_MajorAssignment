@@ -1472,7 +1472,9 @@ class CloudStore:
 
 
 def main():
+    from threading import Thread
     import uvicorn
+    from .dingtalk import DingTalkBridge, DingTalkConfig
     from .web import create_app
 
     parser = argparse.ArgumentParser(description="运输黑匣子云端副本与远程服务")
@@ -1480,6 +1482,7 @@ def main():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8503)
     parser.add_argument("--edge-secret-file", type=Path, help="边云共享密钥文件路径（权限 0600）")
+    parser.add_argument("--dingtalk-config", type=Path, help="钉钉集成配置文件路径（权限 0600，可选）")
     parser.add_argument("--device-id", action="append", help="允许接入的边端设备标识（可重复指定）")
     parser.add_argument("--online-timeout", type=float, default=5.0, help="设备在线判定超时秒数")
     parser.add_argument("--command-ttl", type=float, default=12.0, help="云端审批转交超时秒数")
@@ -1496,8 +1499,34 @@ def main():
     allowed = set(args.device_id) if args.device_id else None
     store = CloudStore(root, secret, online_timeout_s=args.online_timeout,
                        command_ttl_s=args.command_ttl, allowed_devices=allowed)
-    app = create_app(root, cloud=store)
-    uvicorn.run(app, host=args.host, port=args.port)
+    dingtalk = None
+    stop_watch = Event()
+    watcher = None
+    if args.dingtalk_config is not None:
+        dt_cfg = DingTalkConfig.load(args.dingtalk_config)
+        dingtalk = DingTalkBridge(dt_cfg, root, cloud=store)
+        store.on_event = dingtalk.handle_cloud_event
+
+        def watch_offline():
+            while not stop_watch.is_set():
+                try:
+                    dingtalk.check_offline_devices()
+                except Exception:
+                    LOG.exception("设备失联巡检失败")
+                stop_watch.wait(max(1.0, args.online_timeout / 2))
+
+        watcher = Thread(target=watch_offline, name="dingtalk-offline-watch", daemon=True)
+        watcher.start()
+
+    app = create_app(root, cloud=store, dingtalk=dingtalk)
+    try:
+        uvicorn.run(app, host=args.host, port=args.port)
+    finally:
+        stop_watch.set()
+        if watcher is not None:
+            watcher.join(timeout=3)
+        if dingtalk is not None:
+            dingtalk.close()
 
 
 if __name__ == "__main__":
