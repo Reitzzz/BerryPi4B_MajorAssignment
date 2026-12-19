@@ -60,6 +60,13 @@ class Accounts:
             raise ValueError("账号配置无效")
         return cls(key, users)
 
+    def issue_token(self, actor, ttl=SESSION_SECONDS):
+        if actor not in self.users or ttl <= 0:
+            raise ValueError("未知账号或有效期无效")
+        payload = f"{actor}:{int(time()) + int(ttl)}:{secrets.token_hex(16)}".encode()
+        signature = hmac.digest(self.key, payload, "sha256")
+        return urlsafe_b64encode(signature + payload).decode("ascii")
+
     def login(self, actor, password):
         record = self.users.get(actor)
         if record is None or len(password) > 1024:
@@ -67,9 +74,7 @@ class Accounts:
         salt, expected = record
         if not hmac.compare_digest(password_hash(password, salt), expected):
             return None
-        payload = f"{actor}:{int(time()) + SESSION_SECONDS}:{secrets.token_hex(16)}".encode()
-        signature = hmac.digest(self.key, payload, "sha256")
-        return urlsafe_b64encode(signature + payload).decode("ascii")
+        return self.issue_token(actor)
 
     def identify(self, token):
         if not isinstance(token, str) or len(token) > 256:
