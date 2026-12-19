@@ -132,11 +132,13 @@ class CollectorTest(unittest.TestCase):
         self.state(trip_id, lambda _, row: row["phase"] == "ARMED")
         self.assertTrue(self.command("shipper", "press_button", trip_id=trip_id)["ok"])
         self.state(trip_id, lambda trip, _: trip["sign_requested"])
-        self.assertFalse(self.command("visitor", "grant", trip_id=trip_id)["ok"])
-        self.assertTrue(self.command("receiver_a", "grant", trip_id=trip_id)["ok"])
+        pending = self.command("receiver_a", "status")["monitoring"]
+        fields = {"trip_id": trip_id, "request_ms": pending["request_ms"], "risk_ms": None}
+        self.assertFalse(self.command("visitor", "grant", **fields)["ok"])
+        self.assertTrue(self.command("receiver_a", "grant", **fields)["ok"])
         authorized = self.state(trip_id, lambda trip, row: not trip["sign_requested"] and row["phase"] == "AUTHORIZED")
         self.assertEqual(authorized["led"], "BLUE")
-        self.assertFalse(self.command("receiver_a", "grant", trip_id=trip_id)["ok"])
+        self.assertFalse(self.command("receiver_a", "grant", **fields)["ok"])
         self.assertTrue(self.command("shipper", "set_lid", trip_id=trip_id, open=True)["ok"])
         self.state(trip_id, lambda _, row: row["phase"] == "OPEN_OK")
         self.assertTrue(self.command("shipper", "end", trip_id=trip_id)["archive_ready"])

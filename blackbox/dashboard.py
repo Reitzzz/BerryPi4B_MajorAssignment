@@ -171,7 +171,7 @@ def new_trip(data_dir, token, mode="simulator"):
             st.rerun()
 
 
-def live_controls(data_dir, token, actor, trip, sample):
+def live_controls(data_dir, token, actor, trip, sample, metadata, risks):
     trip_id = trip["id"]
     if actor == "shipper":
         scenario = scenario_from_trip(trip)
@@ -192,8 +192,19 @@ def live_controls(data_dir, token, actor, trip, sample):
                 st.session_state["history_to_select"] = trip_id
                 st.session_state["command_message"] = True, "行程已完成，证据包可在运输记录下载。"
                 st.rerun()
-    elif st.button("允许本趟开盖一次", type="primary", width="stretch"):
-        send(data_dir, token, "grant", trip_id=trip_id)
+    elif metadata.get("request_ms") is not None:
+        request_ms, risk_ms = metadata["request_ms"], metadata["risk_ms"]
+        key = f"{trip_id}-{request_ms}"
+        if risks:
+            st.warning("本趟风险记录：" + " · ".join(
+                f"{kind} × {count}" + (f"（峰值 {peak:.2f} g）" if peak is not None else "")
+                for kind, count, peak in risks))
+        known = risk_ms is None or st.checkbox("我已了解本趟风险", key=f"risk-{key}-{risk_ms}")
+        if st.button("允许本趟开盖一次", type="primary", width="stretch", disabled=not known,
+                     key=f"grant-{key}-{risk_ms}"):
+            send(data_dir, token, "grant", trip_id=trip_id, request_ms=request_ms, risk_ms=risk_ms)
+        if st.button("拒绝本次开盖", key=f"reject-{key}"):
+            send(data_dir, token, "reject", trip_id=trip_id, request_ms=request_ms)
 
 
 def live_curves(db, latest):
@@ -225,6 +236,8 @@ def show_active(data_dir, token, actor, trip):
             SELECT t_ms, temp_c FROM samples WHERE temp_c IS NOT NULL ORDER BY t_ms DESC LIMIT 1
         """).fetchone()
         events = db.execute("SELECT id, t_ms, kind, detail FROM events ORDER BY id DESC LIMIT 20").fetchall()
+        risks = db.execute("SELECT kind, COUNT(*), MAX(peak_g) FROM events "
+                           "WHERE level IN ('WARN','HIGH') GROUP BY kind").fetchall() if metadata["sign_requested"] else []
         chart = live_curves(db, sample["t_ms"]) if curves and sample is not None else []
 
     settings = settings_from_trip(metadata)
@@ -257,7 +270,7 @@ def show_active(data_dir, token, actor, trip):
         if temperature:
             st.caption(f"箱温 {temperature['temp_c']:.1f} °C · 采于第 {temperature['t_ms']/1000:.2f} 秒")
 
-    live_controls(data_dir, token, actor, trip, sample)
+    live_controls(data_dir, token, actor, trip, sample, dict(metadata), risks)
     if events:
         st.markdown("**最近事件**")
         st.dataframe([{"行程秒": round(row["t_ms"] / 1000, 2), "事件": row["kind"], "记录": row["detail"]}

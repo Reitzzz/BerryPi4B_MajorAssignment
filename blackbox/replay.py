@@ -2,8 +2,8 @@
 from dataclasses import replace
 
 from .control import checked_thresholds
-from .engine import Frame, TripMonitor
-from .evidence import PlotEnvelope
+from .engine import Decision, Frame, TripMonitor
+from .evidence import PlotEnvelope, has_decisions
 from .storage import read_trip, settings_from_trip
 
 
@@ -78,12 +78,25 @@ def rejudge(db, thresholds):
     """仅替换允许调节的阈值，其他规则和审批输入取自原记录。"""
     settings = settings_from_trip(read_trip(db))
     trial = replace(settings, **checked_thresholds(thresholds))
+    baseline = TripMonitor(settings, retain_events=False) if trial != settings else None
     monitor = TripMonitor(trial)
-    rows = db.execute("SELECT t_ms, ax_g, ay_g, az_g, temp_c, lid_open, button_pressed, grant_actor "
+    decision_column = "decision_json" if has_decisions(db) else "NULL"
+    rows = db.execute(f"SELECT t_ms, ax_g, ay_g, az_g, temp_c, lid_open, button_pressed, grant_actor, {decision_column} "
                       "FROM samples ORDER BY t_ms")
-    for t, x, y, z, temp, lid, button, actor in rows:
-        monitor.feed_update(Frame(t, None if x is None else (x, y, z), temp,
-                                  None if lid is None else bool(lid), None if button is None else bool(button), actor))
+    for t, x, y, z, temp, lid, button, actor, decision in rows:
+        frame = Frame(t, None if x is None else (x, y, z), temp,
+                      None if lid is None else bool(lid), None if button is None else bool(button), actor,
+                      Decision.decode(decision))
+        if baseline is not None:
+            base_update = baseline.feed_update(frame)
+            if (
+                frame.decision is not None
+                and frame.decision.action == "grant"
+                and frame.decision.risk_ms is not None
+                and any(ev["kind"] == "GRANT" for ev in base_update.new_events)
+            ):
+                monitor.allow_cleared_risk_ack(t, frame.decision.risk_ms)
+        monitor.feed_update(frame)
     if monitor.last_t is None:
         raise ValueError("行程没有可重判的采样")
     return {"original": _records(db.execute("SELECT * FROM events ORDER BY id")),

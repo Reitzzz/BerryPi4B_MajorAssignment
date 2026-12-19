@@ -18,7 +18,7 @@ CREATE TABLE trip (id TEXT PRIMARY KEY, name TEXT, source TEXT, replayed_utc TEX
 CREATE TABLE samples (
     t_ms INTEGER PRIMARY KEY, ax_g REAL, ay_g REAL, az_g REAL, temp_c REAL,
     lid_open INTEGER, button_pressed INTEGER, grant_actor TEXT,
-    total_g REAL, tilt_deg REAL, delta_c REAL,
+    total_g REAL, tilt_deg REAL, delta_c REAL, decision_json TEXT,
     phase TEXT, led TEXT, buzzer INTEGER);
 CREATE INDEX samples_valid_temp ON samples(t_ms) WHERE temp_c IS NOT NULL;
 CREATE TABLE events (
@@ -28,7 +28,7 @@ CREATE TABLE events (
     peak_g REAL, peak_ms INTEGER REFERENCES samples(t_ms));
 """
 
-SAMPLE_FIELDS = (*RAW_FIELDS, "total_g", "tilt_deg", "delta_c", "phase", "led", "buzzer")
+SAMPLE_FIELDS = (*RAW_FIELDS, "total_g", "tilt_deg", "delta_c", "decision_json", "phase", "led", "buzzer")
 EVENT_FIELDS = ("id", "t_ms", "kind", "level", "detail", "parent1", "parent2", "peak_g", "peak_ms")
 SAMPLE_INSERT = f"INSERT INTO samples VALUES ({', '.join('?' for _ in SAMPLE_FIELDS)})"
 EVENT_INSERT = f"INSERT INTO events VALUES ({', '.join(f':{field}' for field in EVENT_FIELDS)})"
@@ -51,7 +51,8 @@ def write_replay(db, name, source, monitor, samples):
 
 def verify_replay(db, frames, settings):
     monitor = TripMonitor(settings)
-    rows = db.execute(f"SELECT {', '.join(SAMPLE_FIELDS)} FROM samples ORDER BY t_ms")
+    fields = SAMPLE_FIELDS if has_decisions(db) else ["NULL" if f == "decision_json" else f for f in SAMPLE_FIELDS]
+    rows = db.execute(f"SELECT {', '.join(fields)} FROM samples ORDER BY t_ms")
     for frame, row in zip(frames, rows, strict=True):
         if monitor.feed(frame) != tuple(row):
             raise ValueError(f"回放采样与 SQLite 不符，行程毫秒 {frame.t_ms}")
@@ -63,8 +64,13 @@ def verify_replay(db, frames, settings):
             raise ValueError(f"回放事件与 SQLite 不符，事件编号 {event['id']}")
 
 
+def has_decisions(db):
+    return any(row[1] == "decision_json" for row in db.execute("PRAGMA table_info(samples)"))
+
+
 def csv_tables(db):
-    yield "samples", RAW_FIELDS, "t_ms"
+    fields = (*RAW_FIELDS, "decision_json") if has_decisions(db) else RAW_FIELDS
+    yield "samples", fields, "t_ms"
     yield "events", EVENT_FIELDS, "id"
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='diagnostics' AND type='table'").fetchone():
         yield "diagnostics", ("t_ms", "detail_json"), "t_ms"
@@ -103,7 +109,7 @@ def render_report(db, trip_id, input_name, input_type, trip_settings, *, include
         f"| 最大有效倾角 | {reading(max_tilt, '°')} |",
         f"| 最低 / 最高温度 | {reading(tmin, '°C')} / {reading(tmax, '°C')} |",
         f"| 冲击 / 持续倾斜 / 疑似失重次数 | {counts['SHOCK']} / {counts['TILT']} / {counts['LOW_G']} |",
-        f"| 现场签收请求 / 账号授权发放 / 授权拒绝 | {counts['SIGN_REQUEST']} / {counts['GRANT']} / {counts['GRANT_DENIED']} |",
+        f"| 现场签收请求 / 授权 / 主动拒绝 / 未生效 / 请求到期 | {counts['SIGN_REQUEST']} / {counts['GRANT']} / {counts['REJECT']} / {counts['GRANT_DENIED']} / {counts['REQUEST_EXPIRED']} |",
         f"| 开始或恢复观测时已开盖（未观察到开盖沿） | {counts['OPEN_OBSERVED']} |",
         f"| 由收货人账号授权的开盖 / 无许可开盖次数 | {counts['OPEN_OK']} / {counts['OPEN_UNAUTH']} |",
         f"| 温升 / 组合告警次数 | {counts['TEMP_RISE']} / {counts['SHOCK_TILT'] + counts['OPEN_TEMP']} |",
@@ -126,7 +132,7 @@ def render_report(db, trip_id, input_name, input_type, trip_settings, *, include
         grants = db.execute("""
             SELECT e.id, e.t_ms, e.kind, s.grant_actor
             FROM events AS e JOIN samples AS s ON s.t_ms = e.t_ms
-            WHERE e.kind IN ('GRANT', 'GRANT_DENIED') ORDER BY e.id
+            WHERE e.kind IN ('GRANT', 'REJECT', 'GRANT_DENIED') ORDER BY e.id
         """).fetchall()
         if grants:
             report_lines.extend([
