@@ -9,6 +9,7 @@ from uuid import uuid4
 import zipfile
 
 from .engine import RAW_FIELDS, TripMonitor
+from .monitoring import report_lines as monitoring_lines
 
 
 SCHEMA = """
@@ -114,6 +115,7 @@ def render_report(db, trip_id, input_name, input_type, trip_settings, *, include
         report_lines.append(f"| {eid} | {t/1000:.2f} | {kind} | {level} | {parents} | {crest} |")
     if not timeline:
         report_lines.append("| — | — | 本趟未触发事件 | — | — | — |")
+    report_lines.extend(monitoring_lines(db, trip_settings))
     if include_actors:
         metadata = dict(db.execute("SELECT * FROM trip").fetchone())
         if metadata.get("hardware_json"):
