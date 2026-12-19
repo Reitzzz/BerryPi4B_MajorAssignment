@@ -6,7 +6,7 @@
 
 - **树莓派（边端权威）**：负责传感器采集、事件判定、现场发运与结案、本地审批与落盘；断网期间继续完整运行并可在局域网本地签收。
 - **VPS（云端副本）**：仅监听本机 `127.0.0.1:8503`，经独立 HTTPS 子域名反代暴露；保存按设备行程时间排序的可追溯副本、拒绝现场发运/控制命令、在设备在线时转交收货人审批，设备失联超过 `--online-timeout` 后立即拒绝远程审批但保留历史只读查阅。
-- **凭据隔离**：`accounts.json` 在云端独立初始化（`python -m blackbox.accounts --data-dir /var/lib/blackbox-cloud`）；边云通道使用独立 HMAC-SHA256 共享密钥 `BLACKBOX_EDGE_SECRET`（权限 `0600`），用户密码、会话 Cookie 与设备签名私钥绝不跨边云同步。
+- **凭据隔离**：`accounts.json` 在云端独立初始化（`python -m blackbox.accounts --data-dir /var/lib/blackbox-cloud`）；边云通道使用独立 HMAC-SHA256 共享密钥 `BLACKBOX_EDGE_SECRET`（权限 `0600`），用户密码、会话 Cookie 与设备签名私钥绝不跨边云同步。云端 `/api/device/public-key` 读取预置公钥 `/var/lib/blackbox-cloud/keys/device_ed25519.pub`；边端生成密钥后只通过受信离线介质或 SSH 复制该 `.pub`（公钥）文件，绝不复制 `device_ed25519.key` 私钥，复制后核对公钥 `key_id` 与边端及离线验真包一致。
 
 ## 启动命令参考
 
@@ -29,3 +29,4 @@
 2. 断开树莓派外网：确认树莓派局域网持续记录且本地审批生效；确认公网页面标明设备失联并拒绝远程审批（HTTP 503）。
 3. 恢复外网：确认未补发过期远程审批，原始帧、峰值修订与 `evidence.zip` 断点续传完整收敛且 SHA-256 一致。
 4. 使用访客账号与匿名浏览器抽检公网：确认仅可访问预置公开样例，无法枚举或下载正式行程。
+5. 公钥交接：将边端 `data/keys/device_ed25519.pub` 复制到云端 `/var/lib/blackbox-cloud/keys/device_ed25519.pub` 后重启/由受控账号请求 `/api/device/public-key`，确认返回的公钥与边端 `key_id` 一致；检查云端目录仅有 `.pub` 而无 `.key` 私钥，并用该公钥离线验真一件云端已同步的归档。
