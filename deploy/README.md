@@ -14,6 +14,7 @@
    ```bash
    python3 -m blackbox.accounts --data-dir /var/lib/blackbox-cloud
    # 将 >=32 字符随机密钥写入 /etc/blackbox/cloud.env (chmod 600)
+   # 如启用钉钉，参照 config/dingtalk.example.json 填写 /etc/blackbox/dingtalk.json (chmod 600) 并追加 --dingtalk-config
    # 参考 deploy/blackbox-cloud.service.example 与 deploy/Caddyfile.example 启动服务
    ```
 2. **边端续传运行**（树莓派 4B，与采集进程同用户）：
