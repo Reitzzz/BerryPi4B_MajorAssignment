@@ -12,6 +12,29 @@ def _records(cursor):
     return [dict(zip(keys, row)) for row in cursor]
 
 
+def _tilt_progress(db, start_ms, end_ms):
+    """只补读一个判定周期及其边缘，进度到达持续阈值后封顶。"""
+    cfg = settings_from_trip(read_trip(db))
+    # 起点可能是空帧，回看下界也可能刚错过一帧。两端各留一次采样间隔。
+    before = start_ms - cfg.tilt_hold_ms - 2 * cfg.max_sample_gap_ms
+    rows = db.execute("SELECT t_ms, total_g, tilt_deg FROM samples WHERE t_ms BETWEEN ? AND ? ORDER BY t_ms",
+                      (before, end_ms))
+    since = last = None
+    progress = []
+    for t, total, angle in rows:
+        if last is None or t - last > cfg.max_sample_gap_ms:
+            since = None
+        if total is not None:
+            last = t
+            if angle is None or angle <= cfg.tilt_deg:
+                since = None
+            elif since is None:
+                since = t
+        if t >= start_ms:
+            progress.append(None if since is None else min(last - since, cfg.tilt_hold_ms))
+    return progress
+
+
 def _validate_window(start_ms, end_ms):
     if not 0 <= start_ms <= end_ms or end_ms - start_ms > 60_000:
         raise ValueError("采样窗口须在行程内且跨度不超过 60 秒")
@@ -26,7 +49,8 @@ def window(db, start_ms, end_ms):
     previous = db.execute(
         "SELECT t_ms, temp_c, delta_c FROM samples WHERE t_ms < ? AND temp_c IS NOT NULL ORDER BY t_ms DESC LIMIT 1",
         (start_ms,))
-    return {"samples": samples, "events": events, "previous_temperature": next(iter(_records(previous)), None)}
+    return {"samples": samples, "events": events, "previous_temperature": next(iter(_records(previous)), None),
+            "tilt_progress_ms": _tilt_progress(db, start_ms, end_ms)}
 
 
 def inspect_event(db, event_id):
