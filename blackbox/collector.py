@@ -23,6 +23,7 @@ from .storage import (
     Record, TripWriter, add_storage_options, archive_trip, load_trip_metadata, own_data_dir,
     recover_interrupted, scenario_from_trip, settings_from_trip, trip_path,
 )
+from .verify import ensure_device_keypair
 
 
 LOG = logging.getLogger(__name__)
@@ -159,6 +160,7 @@ class Collector:
         self.hardware = hardware
         self.mode = "hardware" if hardware is not None else "simulator"
         self.output = hardware.output if hardware is not None else SimulatedOutput()
+        ensure_device_keypair(Path(self.data_dir))
 
     def submit(self, command):
         reply = Future()

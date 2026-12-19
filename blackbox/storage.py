@@ -15,7 +15,10 @@ from threading import Event, Lock, Thread
 from time import monotonic
 
 from .engine import FrameUpdate, Settings
-from .evidence import EVENT_INSERT, SAMPLE_INSERT, SCHEMA, make_archive, render_report, timeline_figure
+from .evidence import (
+    EVENT_INSERT, SAMPLE_INSERT, SCHEMA, make_archive, render_html_report, render_report, timeline_figure,
+)
+from .verify import ensure_device_keypair
 
 
 LOG = logging.getLogger(__name__)
@@ -197,7 +200,18 @@ def recover_interrupted(data_dir):
 _plot_lock = Lock()
 
 
-def archive_trip(path, *, zip_level=6):
+def _resolve_device_key_root(path: Path) -> Path:
+    if path.parent.parent.name == "trips":
+        candidate = path.parents[2]
+        if candidate.name == "experiments":
+            return path.parents[3]
+        return candidate
+    return path.parent
+
+
+def archive_trip(path, *, zip_level=6, key_root=None):
+    device_root = key_root if key_root is not None else _resolve_device_key_root(path)
+    signing_key, key_id, _ = ensure_device_keypair(device_root)
     with TemporaryDirectory(prefix=".evidence-", dir=path.parent) as tmp:
         out = Path(tmp)
         with closing(open_readonly(path)) as live, closing(sqlite3.connect(out / "trip.sqlite")) as snapshot:
@@ -217,8 +231,17 @@ def archive_trip(path, *, zip_level=6):
             with _plot_lock:
                 figure = timeline_figure(snapshot, trip_id[:11], source, settings, baseline)
                 figure.savefig(out / "timeline.png", dpi=150)
+            png_bytes = (out / "timeline.png").read_bytes()
+            html_report = render_html_report(
+                snapshot, trip_id, name, source, settings,
+                include_actors=True, timeline_png_bytes=png_bytes, device_key_id=key_id,
+            )
             (out / "report.md").write_text(report, encoding="utf-8")
-            archive = make_archive(out, csv_db=snapshot, compresslevel=zip_level)
+            (out / "report.html").write_text(html_report, encoding="utf-8")
+            archive = make_archive(
+                out, csv_db=snapshot, compresslevel=zip_level,
+                trip_id=trip_id, signing_key=signing_key, key_id=key_id,
+            )
         archive.replace(path.parent / "evidence.zip")
 
 
