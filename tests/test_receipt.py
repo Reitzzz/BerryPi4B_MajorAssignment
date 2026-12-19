@@ -11,6 +11,7 @@ from blackbox.engine import Decision, Frame, Settings, TripMonitor, evaluate
 from blackbox.evidence import verify_replay, write_csvs, write_replay
 from blackbox.inputs import read_frames
 from blackbox.replay import rejudge
+from blackbox.verify import verify_archive
 
 
 class ReceiptTests(unittest.TestCase):
@@ -98,6 +99,25 @@ class ReceiptTests(unittest.TestCase):
 
     def test_original_evidence_package_is_replayable(self):
         source = Path(__file__).resolve().parents[1] / "examples" / "运输黑匣子示例证据.zip"
+        with TemporaryDirectory() as directory, ZipFile(source) as archive:
+            csv = Path(archive.extract("samples.csv", directory))
+            with closing(sqlite3.connect(archive.extract("trip.sqlite", directory))) as db:
+                db.row_factory = sqlite3.Row
+                verify_replay(db, read_frames(csv), settings_from_trip(read_trip(db)))
+                self.assertEqual(db.execute("SELECT count(*) FROM samples").fetchone()[0], 1201)
+                result = rejudge(db, {})
+                self.assertEqual(result["trial"], result["original"])
+
+    def test_signed_demo_sample_verifies_and_replays(self):
+        root = Path(__file__).resolve().parents[1] / "examples"
+        source = root / "运输黑匣子签名示例证据.zip"
+        pub = root / "运输黑匣子签名示例公钥.pub"
+        res = verify_archive(source, public_key=pub)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["signature"]["status"], "VALID")
+        self.assertEqual(res["members"]["status"], "VALID")
+        self.assertEqual(res["event_chain"]["status"], "VALID")
+        self.assertEqual(res["event_chain"]["event_count"], 7)
         with TemporaryDirectory() as directory, ZipFile(source) as archive:
             csv = Path(archive.extract("samples.csv", directory))
             with closing(sqlite3.connect(archive.extract("trip.sqlite", directory))) as db:
