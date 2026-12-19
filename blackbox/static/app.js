@@ -1,11 +1,11 @@
 import { $, q, all, colors, icon, sec, fixed, names, units, values, lidText, title, eColor, escape as esc } from './ui.js';
-import { current, replaceWindow, pause, seek, plot } from './timeline.js';
+import { current, clearWindow, replaceWindow, pause, seek, plot } from './timeline.js';
 import { device } from './device.js';
 
 const drawer=$('drawer'), body=$('detail');
 const roles={shipper:'发运人',receiver_a:'收货人',visitor:'访客'};
 const sources={manual:'手动仿真',demo:'固定仿真',hardware:'设备实测',experiment:'隔离实验'};
-const state={actor:null, demo:null, trip:null, following:false, public:true, revision:0};
+const state={actor:null, demo:null, trip:null, following:false, public:true, cloud:false, sampleState:'READY', revision:0};
 const row=(label,v)=>`<div class="line"><span>${esc(label)}</span><strong>${esc(v)}</strong></div>`;
 const button=(id,text,cls='')=>`<button id="${id}" class="${cls}">${esc(text)}</button>`;
 const eventRow=e=>`<button class="event" data-event="${Number(e.id)}" style="--c:${eColor(e)}">
@@ -13,6 +13,31 @@ const eventRow=e=>`<button class="event" data-event="${Number(e.id)}" style="--c
   <b>${title(e)}<small>#${Number(e.id)} · ${esc(e.level)}</small></b>${icon('ChevronRight')}</button>`;
 
 let toast, panelRevision=0;
+let recoveryTimer=null, recoveryBusy=false, recoveryAttempts=0, recoveryToken=0, recoveryPaused=false, recoveryPending=null;
+let eventRecoveryTimer=null, eventRecoveryBusy=false, eventRecoveryAttempts=0, eventRecoveryToken=0, eventRecoveryPaused=false, activeEventView=null;
+function stopEventRecovery(){
+  eventRecoveryToken++;
+  if(eventRecoveryTimer!==null){clearTimeout(eventRecoveryTimer);eventRecoveryTimer=null}
+  eventRecoveryAttempts=0;
+  eventRecoveryPaused=false;
+}
+function stopRecovery(keepEventView=false){
+  recoveryToken++;
+  if(recoveryTimer!==null){clearTimeout(recoveryTimer);recoveryTimer=null}
+  recoveryAttempts=0;
+  recoveryPaused=false;
+  recoveryPending=null;
+  if(!keepEventView){
+    activeEventView=null;
+    stopEventRecovery();
+  }
+}
+function setSampleControlsDisabled(disabled){
+  for(const id of ['review','lab','play','back','fwd','prev','next','rate','loop']){
+    const el=$(id);
+    if(el)el.disabled=disabled;
+  }
+}
 function notice(message){
   $('notice').hidden=false; $('notice').textContent=message;
   clearTimeout(toast); toast=setTimeout(()=>$('notice').hidden=true,4000);
@@ -29,6 +54,26 @@ function show(label,html){
 const visible=n=>drawer.open && n===panelRevision;
 $('close').onclick=()=>drawer.close();
 drawer.onclick=e=>{if(e.target===drawer && e.clientX<drawer.getBoundingClientRect().left)drawer.close()};
+drawer.addEventListener('close',()=>{
+  activeEventView=null;
+  stopEventRecovery();
+});
+document.addEventListener('visibilitychange',()=>{
+  if(document.hidden){
+    if(recoveryTimer!==null){clearTimeout(recoveryTimer);recoveryTimer=null;recoveryPaused=true}
+    if(eventRecoveryTimer!==null){clearTimeout(eventRecoveryTimer);eventRecoveryTimer=null;eventRecoveryPaused=true}
+    return;
+  }
+  if(recoveryPaused && recoveryPending){
+    recoveryPaused=false;
+    const p=recoveryPending;
+    scheduleSampleRecovery(p.ref,p.t,p.follow,p.span,p.token,0);
+  }
+  if(eventRecoveryPaused && activeEventView && !activeEventView.framesReady && visible(activeEventView.panel)){
+    eventRecoveryPaused=false;
+    scheduleEventFrameRecovery(activeEventView,eventRecoveryToken,0);
+  }
+});
 function report(error){
   const slot=q('#detail .error');
   if(drawer.open && slot)slot.textContent=error.message;
@@ -56,6 +101,7 @@ async function api(path, data, method=data?'POST':'GET'){
 const path=(trip,view,args={})=>'trips/'+encodeURIComponent(trip.id)+'/'+view+'?'+
   new URLSearchParams({...args,lab:trip.lab?1:0});
 function resetSession(actor){
+  stopRecovery();
   state.actor=actor;
   $('account').textContent=roles[actor]??'登录';
   $('sim').hidden=state.public||actor==='visitor';
@@ -65,44 +111,178 @@ function resetSession(actor){
 }
 function paint(trip,data,t,follow){
   if(!data.samples.length)throw Error('该时间段没有采样');
+  const preserveEvent=Boolean(activeEventView && activeEventView.tripId===trip.id && visible(activeEventView.panel));
+  stopRecovery(preserveEvent);
+  setSampleControlsDisabled(false);
   state.trip=trip; state.following=follow;
   q('.tripid').textContent=trip.id.slice(0,11)+' · '+(sources[trip.scenario]??'历史');
-  q('.source').innerHTML='<b class="dot"></b>'+(trip.demo?'公开样例':follow?'跟随现场':'历史回放');
-  $('health').textContent=follow?'设备已连接':'记录的输出命令';
+  q('.source').innerHTML='<b class="dot"></b>'+(trip.demo?'公开样例':follow?(state.cloud?'云端跟随':'跟随现场'):'历史回放');
+  const totalMs=trip.total_t_ms??trip.last_t_ms;
+  const partial=trip.sync && trip.sync.sample_max_ms!=null && totalMs!=null && trip.sync.sample_max_ms<totalMs;
+  state.sampleState=partial?'PARTIAL':'READY';
+  $('health').textContent=partial
+    ? `云端已同步可回放区间 ${sec(trip.sync.sample_min_ms)} 至 ${sec(trip.sync.sample_max_ms)}（补传中）`
+    : (follow?(state.cloud?'云端在线副本':'设备已连接'):'记录的输出命令');
   $('fresh').hidden=follow || trip.status!=='RUNNING';
   $('review').classList.toggle('on',!follow); $('sim').classList.toggle('on',follow);
   $('export').hidden=trip.demo || ![null,'COMPLETED'].includes(trip.status);
-  replaceWindow(data,trip.settings,t,trip.last_t_ms);
+  replaceWindow(data,trip.settings,t,totalMs);
+  if(preserveEvent && activeEventView && !activeEventView.framesReady){
+    const eid=activeEventView.eventId;
+    activeEventView=null;
+    stopEventRecovery();
+    showEvent(eid,trip).catch(()=>{});
+  }
+}
+function scheduleSampleRecovery(ref,t,follow,span,token,delayOverride=null){
+  if(!state.cloud || !state.actor || recoveryToken!==token || state.trip?.id!==ref.id || state.sampleState!=='PENDING_SAMPLES')return;
+  if(state.trip.status!=='RUNNING' && state.trip.total_t_ms==null)return;
+  if(recoveryAttempts>=15){
+    recoveryPending=null;
+    $('health').textContent='采样仍在补传中，请稍后手动刷新';
+    return;
+  }
+  recoveryPending={ref,t,follow,span,token};
+  if(document.hidden){
+    recoveryPaused=true;
+    return;
+  }
+  const delay=delayOverride!==null?delayOverride:(recoveryAttempts<5?1200:3000);
+  recoveryTimer=setTimeout(async()=>{
+    recoveryTimer=null;
+    if(document.hidden){recoveryPaused=true;return}
+    if(recoveryBusy || !state.actor || recoveryToken!==token || state.trip?.id!==ref.id || state.sampleState!=='PENDING_SAMPLES')return;
+    recoveryAttempts++;
+    recoveryBusy=true;
+    try{
+      const detail=await api(path(ref,'detail'));
+      if(recoveryToken!==token || state.trip?.id!==ref.id)return;
+      if(detail.latest){
+        await loadTrip(ref,t,follow,span);
+        return;
+      }
+      if(detail.status!=='RUNNING' && detail.last_t_ms==null){
+        recoveryPending=null;
+        state.trip={...detail,lab:ref.lab,total_t_ms:null,last_t_ms:null};
+        $('health').textContent='该行程无已同步采样，仅可查看元数据与事件';
+        return;
+      }
+    }catch{}
+    finally{recoveryBusy=false}
+    scheduleSampleRecovery(ref,t,follow,span,token);
+  },delay);
+}
+function scheduleEventFrameRecovery(view,token,delayOverride=null){
+  if(!state.cloud || !state.actor || eventRecoveryToken!==token || !activeEventView || activeEventView!==view || view.framesReady || !visible(view.panel))return;
+  if(eventRecoveryAttempts>=15){
+    const note=q('#detail .muted');
+    if(note)note.textContent='关联采样仍在补传中，请稍后手动刷新';
+    return;
+  }
+  if(document.hidden){
+    eventRecoveryPaused=true;
+    return;
+  }
+  const delay=delayOverride!==null?delayOverride:(eventRecoveryAttempts<5?1200:3000);
+  eventRecoveryTimer=setTimeout(async()=>{
+    eventRecoveryTimer=null;
+    if(document.hidden){eventRecoveryPaused=true;return}
+    if(eventRecoveryBusy || !state.actor || eventRecoveryToken!==token || activeEventView!==view || !visible(view.panel))return;
+    eventRecoveryAttempts++;
+    eventRecoveryBusy=true;
+    try{
+      const detail=await api(path(view.ref,'detail'));
+      if(eventRecoveryToken!==token || activeEventView!==view || !visible(view.panel))return;
+      if(detail.latest){
+        const evRes=await api(path(view.ref,'event',{id:view.eventId}));
+        if(eventRecoveryToken!==token || activeEventView!==view || !visible(view.panel))return;
+        const ev=evRes.event;
+        const frames=ev.frames||[];
+        const hasTrig=frames.some(f=>f.t_ms===ev.t_ms);
+        const hasPk=ev.peak_ms==null || frames.some(f=>f.t_ms===ev.peak_ms);
+        if(evRes.frames_ready || (hasTrig && hasPk)){
+          activeEventView=null;
+          stopEventRecovery();
+          await showEvent(view.eventId,view.ref);
+          return;
+        }
+      }
+      const syncMax=detail.sync?.sample_max_ms;
+      const terminalCaughtUp=detail.status!=='RUNNING' && (
+        detail.last_t_ms==null || (syncMax!=null && syncMax>=detail.last_t_ms)
+      );
+      if(terminalCaughtUp){
+        const note=q('#detail .muted');
+        if(note)note.textContent='该事件关联采样帧缺失，暂不可显示局部波形与帧定位';
+        return;
+      }
+    }catch{}
+    finally{eventRecoveryBusy=false}
+    scheduleEventFrameRecovery(view,token);
+  },delay);
+}
+function paintPendingSamples(trip,ref,t,follow,span){
+  const preserveEvent=Boolean(activeEventView && activeEventView.tripId===trip.id && visible(activeEventView.panel));
+  stopRecovery(preserveEvent);
+  const token=recoveryToken;
+  state.trip=trip; state.following=false; state.sampleState='PENDING_SAMPLES';
+  q('.tripid').textContent=trip.id.slice(0,11)+' · '+(sources[trip.scenario]??'历史');
+  q('.source').innerHTML='<b class="dot"></b>云端副本 · 采样补传中';
+  const mayRecover=trip.status==='RUNNING' || trip.total_t_ms!=null;
+  $('health').textContent=mayRecover?'云端已收到行程元数据与告警，采样补传中…':'该行程无已同步采样，仅可查看元数据与事件';
+  $('fresh').hidden=true;
+  $('review').classList.remove('on'); $('sim').classList.remove('on');
+  $('export').hidden=trip.demo || !(trip.status==='COMPLETED' && trip.sync?.archive_ready);
+  const riskCount=(trip.risks||[]).reduce((sum,item)=>sum+(item.count||0),0);
+  clearWindow(trip.settings,trip.total_t_ms,riskCount);
+  setSampleControlsDisabled(true);
+  if(mayRecover)scheduleSampleRecovery(ref,t,follow,span,token);
 }
 function demo(){
+  stopRecovery();
   const d=state.demo; state.revision++;
   paint({...d.meta,demo:true,settings:d.cfg,last_t_ms:d.samples.at(-1).t_ms},d,7200,false);
 }
 async function loadTrip(ref,t=null,follow=false,span=30000){
+  const preserveEvent=Boolean(activeEventView && activeEventView.tripId===ref.id && visible(activeEventView.panel));
+  stopRecovery(preserveEvent);
   const n=++state.revision;
   const delays=[120,200,350,500];
   let detail=await api(path(ref,'detail'));
   if(state.revision!==n)return;
-  for(let i=0;!detail.latest && detail.status==='RUNNING' && i<delays.length;i++){
-    $('health').textContent='正在等待首帧采样…';
-    notice('正在等待首帧采样…');
-    await sleep(delays[i]);
-    if(state.revision!==n)return;
-    detail=await api(path(ref,'detail'));
-    if(state.revision!==n)return;
+  if(!state.cloud){
+    for(let i=0;!detail.latest && detail.status==='RUNNING' && i<delays.length;i++){
+      $('health').textContent='正在等待首帧采样…';
+      notice('正在等待首帧采样…');
+      await sleep(delays[i]);
+      if(state.revision!==n)return;
+      detail=await api(path(ref,'detail'));
+      if(state.revision!==n)return;
+    }
   }
   const trip={...detail,lab:ref.lab};
-  if(!detail.latest)throw apiError(detail.status==='RUNNING'?'首帧采样等待超时，请检查设备采集状态':'尚未收到采样',{status:0});
+  if(!detail.latest){
+    if(state.cloud){
+      trip.total_t_ms=detail.last_t_ms??null;
+      trip.last_t_ms=null;
+      paintPendingSamples(trip,ref,t,follow,span);
+      return;
+    }
+    throw apiError(detail.status==='RUNNING'?'首帧采样等待超时，请检查设备采集状态':'尚未收到采样',{status:0});
+  }
+  trip.total_t_ms=detail.last_t_ms??detail.latest.t_ms;
   trip.last_t_ms=detail.latest.t_ms;
-  const target=t??(follow?trip.last_t_ms:0);
-  const start=Math.max(0,Math.min(trip.last_t_ms-span,Math.round(target-span/2)));
-  const data=await api(path(trip,'window',{start,end:Math.min(start+span,trip.last_t_ms)}));
+  const minT=trip.sync?.sample_min_ms??0;
+  const maxT=trip.last_t_ms;
+  const target=Math.max(minT,Math.min(maxT,t??(follow?maxT:minT)));
+  const start=Math.max(minT,Math.min(maxT-span,Math.round(target-span/2)));
+  const data=await api(path(trip,'window',{start,end:Math.min(start+span,maxT)}));
   if(state.revision!==n)return;
   paint(trip,data,target,follow&&trip.status==='RUNNING');
 }
 function freeze(){
   state.revision++; state.following=false;
-  if(state.trip?.status==='RUNNING'){
+  if(state.trip?.status==='RUNNING' && state.sampleState!=='PENDING_SAMPLES'){
     $('fresh').hidden=false; q('.source').textContent='暂停跟随';
     $('review').classList.add('on'); $('sim').classList.remove('on');
   }
@@ -110,6 +290,7 @@ function freeze(){
 $('chart').addEventListener('scrub',freeze);
 $('fresh').onclick=run(()=>loadTrip(state.trip,null,true));
 $('review').onclick=run(()=>{
+  if(!current().frame){notice('采样补传中，暂不可定位回放区间');return}
   if(state.trip.demo){pause();seek(0);return}
   freeze();
   const t=current().frame.t_ms;
@@ -165,18 +346,44 @@ async function showEvent(id,ref=state.trip){
     waveform={samples:state.demo.samples.filter(f=>f.t_ms>=focus-2000&&f.t_ms<=focus+3000)};
   }else({event,parents,waveform}=await api(path(ref,'event',{id})));
   if(!visible(n))return;
-  show(title(event),row('事件号','#'+event.id)+row('发生时刻',sec(event.t_ms))+row('记录',event.detail)+
+  const evFrames=event.frames||[];
+  const hasTrigger=ref.demo || evFrames.some(f=>f.t_ms===event.t_ms);
+  const hasPeak=event.peak_ms!=null && (ref.demo || evFrames.some(f=>f.t_ms===event.peak_ms));
+  const framesReady=hasTrigger && (event.peak_ms==null || hasPeak);
+  const hasWave=(waveform?.samples||[]).length>0;
+  const sameTrip=state.trip && state.trip.id===ref.id;
+  const permanentlyMissing=state.cloud && !ref.demo && !framesReady && sameTrip && state.trip.status!=='RUNNING' && (
+    state.trip.total_t_ms==null || state.sampleState==='READY'
+  );
+  const missingTip=permanentlyMissing
+    ? '该事件关联采样帧缺失，暂不可显示局部波形与帧定位'
+    : '关联采样补传中，暂不可显示局部波形与帧定位';
+  const detailPanel=show(title(event),row('事件号','#'+event.id)+row('发生时刻',sec(event.t_ms))+row('记录',event.detail)+
     (event.peak_ms==null?'':row('采样峰值',fixed(event.peak_g)+' g · '+sec(event.peak_ms)))+
-    '<h3>局部合加速度</h3><canvas id="peak"></canvas>'+
+    (hasWave?'<h3>局部合加速度</h3><canvas id="peak"></canvas>':'<p class="muted">'+missingTip+'</p>')+
     (parents.length?'<h3>关联事件 · 按时序</h3>'+parents.map(eventRow).join(''):'')+
     button('locate','跳至事件帧','cta')+(event.peak_ms!=null?button('toPeak','定位峰值'):'')+button('allEvents','返回事件记录'));
-  plot($('peak'),waveform.samples.map(f=>[f.t_ms,f.total_g]),colors[0]);
+  stopEventRecovery();
+  if(ref.demo){
+    activeEventView=null;
+  }else{
+    activeEventView={panel:detailPanel,tripId:ref.id,ref,eventId:event.id,framesReady};
+    if(state.cloud && !framesReady && !permanentlyMissing){
+      scheduleEventFrameRecovery(activeEventView,eventRecoveryToken);
+    }
+  }
+  if(hasWave)plot($('peak'),waveform.samples.map(f=>[f.t_ms,f.total_g]),colors[0]);
   const go=async t=>{if(ref.demo)seek(t);else await loadTrip(ref,t,false,5000);drawer.close()};
-  $('locate').onclick=run(()=>go(event.t_ms));
-  if($('toPeak'))$('toPeak').onclick=run(()=>go(event.peak_ms));
+  $('locate').disabled=!hasTrigger;
+  if(hasTrigger)$('locate').onclick=run(()=>go(event.t_ms));
+  if($('toPeak')){
+    $('toPeak').disabled=!hasPeak;
+    if(hasPeak)$('toPeak').onclick=run(()=>go(event.peak_ms));
+  }
   $('allEvents').onclick=run(()=>listEvents());
 }
 function channel(i){
+  if(!current().frame){notice('采样补传中，暂不可查看单帧波形');return}
   freeze();
   const {frame:f,frames,temp,cfg}=current();
   const last=frames.findLast(x=>x.t_ms<=f.t_ms && x.phase!=='LID_UNKNOWN' && x.lid_open!=null);
@@ -206,9 +413,11 @@ $('info').onclick=run(async()=>{
   const n=show('行程信息',row('编号',trip.id)+row('来源',sources[trip.scenario]??trip.source)+
     row('任务',trip.shipment?.task)+row('仪器',trip.shipment?.instrument)+row('备注',trip.shipment?.notes)+
     row('指定收货人',trip.demo?'无':cfg.receiver_id)+
+    (state.cloud && state.sampleState==='PENDING_SAMPLES'?button('refreshSamples','刷新采样状态','cta'):'')+
     '<h3>本趟阈值</h3>'+row('冲击',cfg.shock_g+' g')+row('持续倾斜',cfg.tilt_deg+'° · '+sec(cfg.tilt_hold_ms))+
     row('温升',cfg.rise_c+' °C')+row('消抖',cfg.debounce_ms+' ms')+
     row('开盖许可',sec(cfg.grant_ms))+'<section id="stats"></section>');
+  if($('refreshSamples'))$('refreshSamples').onclick=run(async()=>{await loadTrip(trip,null,trip.status==='RUNNING');drawer.close()});
   const stats=trip.demo?state.demo.summary:await api(path(trip,'summary'));
   if(!visible(n))return;
   $('stats').innerHTML='<h3>监测覆盖</h3>'+Object.entries({imu:'加速度',temperature:'温度',button:'按钮',lid:'箱盖'}).map(([k,name])=>{
@@ -222,7 +431,7 @@ async function archive(lab=false,offset=0){
   if(!state.actor)return account();
   freeze();
   const n=show(lab?'实验记录':'运输档案',button('preset','公开样例 · 24 秒')+
-    (state.actor==='shipper'?button('toggle',lab?'正式记录':'隔离实验记录'):'')+'<div id="list">正在读取…</div>');
+    (state.actor==='shipper'&&!state.cloud?button('toggle',lab?'正式记录':'隔离实验记录'):'')+'<div id="list">正在读取…</div>');
   $('preset').onclick=()=>{demo();drawer.close()};
   if($('toggle'))$('toggle').onclick=run(()=>archive(!lab));
   const data=await api('trips?lab='+(lab?1:0)+'&offset='+offset);
@@ -244,7 +453,7 @@ async function archive(lab=false,offset=0){
       if(!visible(n))return;
       plot(entry.querySelector('canvas'),info.points,colors[0],info.gap);
       extra.textContent=[info.risk,info.gaps?'存在盲区':'无记录盲区',info.ready?'可下载':'未归档'].join(' · ');
-      if(state.actor==='shipper'&&!info.ready&&item.status==='COMPLETED'){
+      if(state.actor==='shipper'&&!state.cloud&&!info.ready&&item.status==='COMPLETED'){
         const retry=document.createElement('button');retry.textContent='重试归档';
         retry.onclick=run(async()=>{
           if(retry.disabled)return;
@@ -268,6 +477,7 @@ async function archive(lab=false,offset=0){
 $('archive').onclick=run(()=>archive());
 
 async function lab(){
+  if(!current().frame){notice('采样补传中，暂不可执行实验对照');return}
   freeze();
   const trip=state.trip, {first,last}=current();
   const n=show('实验对照','正在读取…');
@@ -305,6 +515,7 @@ async function init(){
   state.demo=await api('demo');
   const mode=await api('mode');
   state.public=mode.public;
+  state.cloud=Boolean(mode.cloud);
   resetSession(mode.public?null:(await api('session')).actor);
 }
 run(init)();

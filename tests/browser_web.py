@@ -337,6 +337,129 @@ def run(server, browser, screens):
             raise AssertionError(errors)
 
 
+def check_cloud_mode(browser, errors):
+    from .test_edge_cloud import EdgeCloudTests
+    from blackbox.edge_sync import EdgeSyncClient
+    from blackbox.control import Command
+    from blackbox.engine import Settings
+    import time
+
+    cloud = EdgeCloudTests()
+    cloud.setUp()
+    try:
+        tid = "TR-" + "ab" * 16
+        cloud.collector.submit(Command(
+            "start", "shipper", tid, Settings(receiver_id="receiver_a"), "manual",
+            shipment={"task": "CLOUD-UI", "instrument": "精密光谱仪", "notes": ""},
+        ))
+        time.sleep(0.25)
+        sync = EdgeSyncClient(cloud.edge_dir, cloud.base_url, "pi4b-01", cloud.secret,
+                              collector=cloud.collector, batch_size=2)
+        sync.sync_once()
+        # 等待设备超时离线，验证云端前端离线提示无闪烁且无现场控制按钮，同时部分采样显示可回放区间
+        time.sleep(0.75)
+
+        page = browser.new_page(viewport={"width": 1280, "height": 800})
+        page.set_default_timeout(6000)
+        page.on("pageerror", lambda error: errors.append(f"cloud-ui: {error}"))
+        page.goto(cloud.base_url + "/")
+        page.click("#account")
+        page.select_option("select[name=actor]", "shipper")
+        page.fill("input[name=password]", cloud.passwords["shipper"])
+        page.click("#login button")
+        expect(page.locator("#operating")).to_contain_text("云端远程副本")
+        expect(page.locator("#operating")).to_contain_text("失联")
+        expect(page.locator("#dispatch")).to_have_count(0)
+        # 等待超过 1 秒确保定时轮询不会覆盖成“数据过期”
+        page.wait_for_timeout(1200)
+        expect(page.locator("#operating")).to_contain_text("云端远程副本")
+        page.click("#close")
+        page.click("#archive")
+        expect(page.locator("#toggle")).to_have_count(0)
+        page.click(".entry")
+        expect(page.locator("#health")).to_contain_text("云端已同步可回放区间")
+
+        # 验证云端事件先于采样到达（PENDING_SAMPLES）时可打开元数据与事件详情，且样本到达后自动恢复
+        import json as _json
+        tid_pending = "TR-" + "cd" * 16
+        cloud.store.sync_trip("pi4b-01", {
+            "trip": {
+                "id": tid_pending, "name": "先事件后采样", "source": "simulator",
+                "settings_json": _json.dumps({"receiver_id": "receiver_a", "shock_g": 1.8}),
+                "status": "RUNNING", "started_utc": "2026-12-18T12:00:00+00:00",
+                "last_t_ms": 200, "scenario": "manual",
+                "shipment_json": _json.dumps({"task": "PENDING-UI", "instrument": "示波器", "notes": ""}),
+            },
+            "events": [{
+                "id": 1, "t_ms": 100, "kind": "SHOCK", "level": "WARN",
+                "detail": "合加速度超过 1.80 g", "parent1": None, "parent2": None,
+                "peak_g": 2.5, "peak_ms": 100,
+            }],
+            "diagnostics": [],
+        })
+        page.click("#archive")
+        page.locator(".entry", has_text="PENDING-UI").click()
+        expect(page.locator("#drawer")).not_to_be_visible()
+        expect(page.locator("#health")).to_contain_text("采样补传中")
+        expect(page.locator("#frame")).to_contain_text("采样补传中")
+        expect(page.locator("#review")).to_be_disabled()
+        expect(page.locator("#play")).to_be_disabled()
+        page.click("#events")
+        page.locator("#detail .event").first.click()
+        expect(page.locator("#detail")).to_contain_text("关联采样补传中")
+        expect(page.locator("#locate")).to_be_disabled()
+        expect(page.locator("#toPeak")).to_be_disabled()
+        # 模拟页面隐藏期间停止恢复轮询，切回可见后再继续恢复
+        hidden_requests = []
+        page.on("request", lambda req: hidden_requests.append(req.url) if f"/api/trips/{tid_pending}/" in req.url else None)
+        page.evaluate("""() => {
+          Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+          document.dispatchEvent(new Event('visibilitychange'));
+        }""")
+        page.wait_for_timeout(150)
+        hidden_requests.clear()
+        page.wait_for_timeout(1400)
+        assert not hidden_requests, f"页面隐藏期间不应继续轮询：{hidden_requests}"
+        page.evaluate("""() => {
+          Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+          document.dispatchEvent(new Event('visibilitychange'));
+        }""")
+        # 第一批仅补传 0 ms：主界面切入 PARTIAL 可回放，但 100 ms 事件帧仍未到达、定位继续禁用
+        cloud.store.sync_samples("pi4b-01", {
+            "trip_id": tid_pending,
+            "samples": [
+                [0, 0.0, 0.0, 1.0, 22.0, 0, 0, None, 1.0, 0.0, 0.0, None, "ARMED", "GREEN", 0],
+            ],
+        })
+        expect(page.locator("#play")).to_be_enabled(timeout=5000)
+        expect(page.locator("#frame")).to_contain_text("T +")
+        expect(page.locator("#locate")).to_be_disabled()
+        expect(page.locator("#toPeak")).to_be_disabled()
+        # 第二批补传 100 ms 与 200 ms：无需手动刷新，事件详情应继续自动恢复并启用定位按钮
+        cloud.store.sync_samples("pi4b-01", {
+            "trip_id": tid_pending,
+            "samples": [
+                [100, 0.0, 0.0, 2.5, 22.0, 0, 0, None, 2.5, 0.0, 0.0, None, "ARMED", "YELLOW", 0],
+                [200, 0.0, 0.0, 1.0, 22.0, 0, 0, None, 1.0, 0.0, 0.0, None, "ARMED", "YELLOW", 0],
+            ],
+        })
+        expect(page.locator("#locate")).to_be_enabled(timeout=5000)
+        expect(page.locator("#toPeak")).to_be_enabled(timeout=5000)
+        page.click("#close")
+
+        # 验证设备在线但采集器不可用时明确提示“采集器暂不可用”，不伪装成仿真空闲
+        cloud.store.heartbeat("pi4b-01", {
+            "mode": "unknown", "collector_available": False, "lid_closed": False, "monitoring": None,
+        })
+        page.click("#sim")
+        expect(page.locator("#operating")).to_contain_text("采集器暂不可用")
+        expect(page.locator("#actions")).to_contain_text("已暂停远程审批")
+        page.click("#close")
+        page.close()
+    finally:
+        cloud.doCleanups()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--screens", type=Path)
@@ -349,6 +472,10 @@ if __name__ == "__main__":
             browser = pw.chromium.launch(channel=args.channel)
             try:
                 run(server, browser, args.screens)
+                cloud_errors = []
+                check_cloud_mode(browser, cloud_errors)
+                if cloud_errors:
+                    raise AssertionError(cloud_errors)
             finally:
                 browser.close()
     finally:

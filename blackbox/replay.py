@@ -53,7 +53,7 @@ def window(db, start_ms, end_ms):
             "tilt_progress_ms": _tilt_progress(db, start_ms, end_ms)}
 
 
-def inspect_event(db, event_id):
+def inspect_event(db, event_id, *, allow_missing_frames=False):
     def resolve(index):
         records = _records(db.execute("SELECT * FROM events WHERE id=?", (index,)))
         if not records:
@@ -61,14 +61,22 @@ def inspect_event(db, event_id):
         event = records[0]
         frames = _records(db.execute(
             "SELECT * FROM samples WHERE t_ms IN (?, ?) ORDER BY t_ms", (event["t_ms"], event["peak_ms"])))
-        if {row["t_ms"] for row in frames} != {event["t_ms"], event["peak_ms"]} - {None}:
+        expected = {event["t_ms"], event["peak_ms"]} - {None}
+        missing = {row["t_ms"] for row in frames} != expected
+        if missing and not allow_missing_frames:
             raise ValueError(f"事件 #{index} 缺少关联帧")
-        return event | {"frames": frames}
+        item = event | {"frames": frames}
+        if allow_missing_frames:
+            item["frames_ready"] = not missing
+        return item
 
     event = resolve(event_id)
     parents = [resolve(event[key]) for key in ("parent1", "parent2") if event[key] is not None]
     focus_ms = event["peak_ms"] if event["peak_ms"] is not None else event["t_ms"]
-    return {"event": event, "parents": parents, "waveform": window(db, max(0, focus_ms - 2000), focus_ms + 3000)}
+    result = {"event": event, "parents": parents, "waveform": window(db, max(0, focus_ms - 2000), focus_ms + 3000)}
+    if allow_missing_frames:
+        result["frames_ready"] = bool(event.get("frames_ready")) and all(p.get("frames_ready") for p in parents)
+    return result
 
 
 def sampling(db, start_ms, end_ms, offset_ms=500):

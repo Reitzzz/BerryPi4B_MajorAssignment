@@ -4,6 +4,8 @@ from collections import OrderedDict
 from contextlib import closing
 from dataclasses import asdict
 from functools import lru_cache
+import hashlib
+import hmac
 import json
 import logging
 from math import ceil
@@ -11,6 +13,7 @@ from pathlib import Path
 import sqlite3
 from threading import Lock
 from time import monotonic
+from uuid import uuid4
 
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
@@ -20,8 +23,9 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 from .accounts import Accounts, SESSION_SECONDS
-from .control import (FIELDS, REQUEST_LIMIT, Rejected, decode_request, encode_request,
-                      request as send, sanitize_unavailable_result, socket_path)
+from .cloud import ALLOWED_REMOTE_ACTIONS, MAX_ARCHIVE_BYTES, MAX_EDGE_JSON_BYTES, sha256_bytes
+from .control import (FIELDS, REQUEST_LIMIT, Rejected, checked_thresholds, decode_request,
+                      encode_request, request as send, sanitize_unavailable_result, socket_path)
 from .engine import Settings, evaluate
 from .evidence import write_replay
 from .inputs import DEMO_SCENARIO
@@ -35,6 +39,7 @@ COOKIE = "blackbox_web"
 LOG = logging.getLogger("blackbox.web")
 STATIC = Path(__file__).with_name("static")
 PRIVATE = {"Cache-Control": "private, no-store"}
+EDGE_JSON_LIMIT = MAX_EDGE_JSON_BYTES
 LOGIN_MAX_CONCURRENT = 2
 LOGIN_FAILURE_LIMIT = 10
 LOGIN_WINDOW_SECONDS = 60.0
@@ -114,6 +119,15 @@ def response(data, status=200, *, extra_headers=None):
     return JSONResponse(data, status_code=status, headers=headers)
 
 
+async def read_body_limited(request, limit):
+    raw = bytearray()
+    async for chunk in request.stream():
+        raw.extend(chunk)
+        if len(raw) > limit:
+            raise HTTPException(413, "请求过大")
+    return bytes(raw)
+
+
 def actor_of(request):
     return request.app.state.accounts.identify(request.cookies.get(COOKIE))
 
@@ -183,7 +197,7 @@ async def session(request):
 
 
 async def command(request):
-    require_actor(request)
+    actor = require_actor(request)
     action = request.path_params["action"]
     if action not in FIELDS:
         raise HTTPException(404, "未知操作")
@@ -195,6 +209,41 @@ async def command(request):
     message = dict(data, token=token, action=action)
     if len(encode_request(token, action, **data)) > REQUEST_LIMIT:
         raise HTTPException(413, "命令过长")
+    if state.cloud is not None:
+        if action not in ("status", *ALLOWED_REMOTE_ACTIONS):
+            raise HTTPException(403, "现场发运与设备控制仅限局域网边端操作")
+        try:
+            decode_request(message, state.accounts)
+        except Rejected as error:
+            raise HTTPException(400, str(error)) from error
+        if action == "status":
+            result = await run_in_threadpool(state.cloud.status_for_actor, actor)
+            return response(result)
+        try:
+            result = await run_in_threadpool(state.cloud.relay_approval, actor, action, data)
+        except Rejected as error:
+            raise HTTPException(400, str(error)) from error
+        except (sqlite3.Error, OSError):
+            return response(
+                {"ok": False, "unavailable": True, "outcome_unknown": False, "message": "审批服务暂时不可用，请稍后重试"},
+                503,
+            )
+        if result.get("forbidden"):
+            return response(result, 403)
+        if (
+            result.get("unavailable")
+            or result.get("device_offline")
+            or result.get("outcome_unknown")
+            or result.get("command_status") == "EXPIRED"
+        ):
+            safe = sanitize_unavailable_result(result)
+            if safe.get("message") != result.get("message"):
+                LOG.warning(
+                    "Web 云端控制回执已脱敏（stage=cloud_command, action=%s, block=%s, unknown=%s）",
+                    action, result.get("approval_block_reason"), bool(result.get("outcome_unknown")),
+                )
+            return response(safe, 503)
+        return response(result, 200 if result.get("ok") else 409)
     try:
         parsed = decode_request(message, state.accounts)
         if state.collector is None:
@@ -220,6 +269,8 @@ def collection(request):
     actor = require_actor(request)
     root = request.app.state.data_dir
     if request.query_params.get("lab") == "1":
+        if request.app.state.cloud is not None:
+            raise HTTPException(403, "云端不提供隔离实验目录")
         if actor != "shipper":
             raise HTTPException(403, "实验仅限发运人")
         root = root / "experiments"
@@ -276,11 +327,15 @@ def query(request, db, action, params=None):
     if action == "event":
         event_id = number(request, "id", 0)
         try:
-            return inspect_event(db, event_id)
+            return inspect_event(
+                db,
+                event_id,
+                allow_missing_frames=request.app.state.cloud is not None,
+            )
         except LookupError as error:
             raise HTTPException(400, str(error)) from error
         except ValueError as error:
-            if str(error).startswith("事件"):
+            if str(error) in ("未找到事件", "事件没有对应的原始采样帧"):
                 raise HTTPException(400, str(error)) from error
             raise
     if action == "summary":
@@ -288,7 +343,6 @@ def query(request, db, action, params=None):
         return monitor.summary() | {"gaps": monitor.gaps}
     if action == "compare":
         try:
-            from .control import checked_thresholds
             checked_thresholds(params)
         except ValueError as error:
             raise HTTPException(400, str(error)) from error
@@ -304,16 +358,15 @@ def query(request, db, action, params=None):
                                                       (offset,))]}
     start = number(request, "start", 0)
     end = number(request, "end", start + 30000)
+    if start < 0 or end < start or end - start > 60_000:
+        raise HTTPException(400, "查询窗口必须为 0 至 60 秒")
     if action == "sampling":
-        try:
-            return sampling(db, start, end, number(request, "offset", 500))
-        except ValueError as error:
-            raise HTTPException(400, str(error)) from error
+        offset = number(request, "offset", 500)
+        if not 0 <= offset < 1000:
+            raise HTTPException(400, "偏移须在 0 至 999 ms")
+        return sampling(db, start, end, offset)
     if action == "window":
-        try:
-            return window(db, start, end)
-        except ValueError as error:
-            raise HTTPException(400, str(error)) from error
+        return window(db, start, end)
     raise HTTPException(404, "未知查询")
 
 
@@ -351,6 +404,8 @@ def read_record(request, action, params=None):
             result = brief(snapshot) | {"settings": asdict(settings_from_trip(snapshot)),
                                         "latest": dict(last) if last else None,
                                         "risks": [dict(r) for r in risks]}
+            if request.app.state.cloud is not None:
+                result["sync"] = request.app.state.cloud.trip_sync_info(trip["id"])
         else:
             result = query(request, db, action, params)
     return response(result)
@@ -382,7 +437,154 @@ def demo_data():
                 "sampling": sampling(db, 0, 24000), "comparison": rejudge(db, {"shock_g": 2.3})}
 
 
-def create_app(data_dir, *, collector=None):
+async def edge_json(request, handler):
+    cloud = request.app.state.cloud
+    try:
+        device_id, nonce, signed_hash = await run_in_threadpool(
+            cloud.precheck_device, request.headers, request.method, request.url.path
+        )
+    except PermissionError as error:
+        raise HTTPException(401, str(error)) from error
+    raw = await read_body_limited(request, EDGE_JSON_LIMIT)
+    if not hmac.compare_digest(signed_hash, sha256_bytes(raw)):
+        raise HTTPException(401, "请求体摘要不匹配")
+    try:
+        await run_in_threadpool(cloud.consume_nonce, nonce)
+    except PermissionError as error:
+        raise HTTPException(401, str(error)) from error
+    try:
+        data = json.loads(raw)
+    except (ValueError, UnicodeError, RecursionError):
+        raise HTTPException(400, "无效 JSON") from None
+    if not isinstance(data, dict):
+        raise HTTPException(400, "需要 JSON 对象")
+    try:
+        return response(await run_in_threadpool(handler, device_id, data))
+    except PermissionError as error:
+        raise HTTPException(403, str(error)) from error
+    except LookupError as error:
+        raise HTTPException(409, str(error)) from error
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from error
+
+
+async def edge_archive(request):
+    cloud = request.app.state.cloud
+    try:
+        device_id, nonce, signed_hash = await run_in_threadpool(
+            cloud.precheck_device, request.headers, request.method, request.url.path
+        )
+    except PermissionError as error:
+        raise HTTPException(401, str(error)) from error
+    trip_id = request.path_params["trip_id"]
+    expected = request.headers.get("x-archive-sha256", "")
+    try:
+        await run_in_threadpool(cloud.precheck_archive, device_id, trip_id, expected, signed_hash)
+    except PermissionError as error:
+        raise HTTPException(403, str(error)) from error
+    except LookupError as error:
+        raise HTTPException(409, str(error)) from error
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from error
+
+    # 预检通过后再登记在途上传并流式写入临时文件，防同行程并发写双份临时文件与断连泄露
+    inflight_lock = request.app.state.archive_inflight_lock
+    inflight = request.app.state.archive_inflight
+    with inflight_lock:
+        if trip_id in inflight:
+            raise HTTPException(409, "该行程归档正在上传中，请稍后重试")
+        inflight.add(trip_id)
+
+    staging_dir = cloud.data_dir / "trips" / trip_id
+    tmp = staging_dir / f".upload-{uuid4().hex}.zip"
+    digest = hashlib.sha256()
+    total = 0
+    stream = None
+    try:
+        stream = await run_in_threadpool(tmp.open, "wb")
+        try:
+            async for chunk in request.stream():
+                total += len(chunk)
+                if total > MAX_ARCHIVE_BYTES:
+                    raise HTTPException(413, "请求过大")
+                if chunk:
+                    digest.update(chunk)
+                    await run_in_threadpool(stream.write, chunk)
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
+            stream = None
+        actual = digest.hexdigest()
+        if not hmac.compare_digest(signed_hash, actual):
+            raise HTTPException(401, "请求体摘要不匹配")
+        try:
+            # 长传输结束时复核时间戳仍有效再原子消费 nonce
+            await run_in_threadpool(
+                cloud.precheck_device, request.headers, request.method, request.url.path
+            )
+            await run_in_threadpool(cloud.consume_nonce, nonce)
+        except PermissionError as error:
+            raise HTTPException(401, str(error)) from error
+        try:
+            result = await run_in_threadpool(cloud.sync_archive_file, device_id, trip_id, tmp, actual, expected)
+        except PermissionError as error:
+            raise HTTPException(403, str(error)) from error
+        except LookupError as error:
+            raise HTTPException(409, str(error)) from error
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from error
+        return response(result)
+    finally:
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        with inflight_lock:
+            inflight.discard(trip_id)
+
+
+async def edge_heartbeat(request):
+    return await edge_json(request, request.app.state.cloud.heartbeat)
+
+
+async def edge_sync_trip(request):
+    return await edge_json(request, request.app.state.cloud.sync_trip)
+
+
+async def edge_sync_samples(request):
+    return await edge_json(request, request.app.state.cloud.sync_samples)
+
+
+async def edge_command_reply(request):
+    cmd_id = request.path_params["cmd_id"]
+    return await edge_json(request, lambda dev, data: request.app.state.cloud.complete_command(dev, cmd_id, data))
+
+
+def mode_info(request):
+    cloud = getattr(request.app.state, "cloud", None)
+    if cloud is None:
+        return response({"public": request.app.state.data_dir is None})
+    actor = actor_of(request)
+    if not actor or actor == "visitor":
+        return response({"public": False, "cloud": True})
+    summary = cloud.mode_summary()
+    return response({
+        "public": False,
+        "cloud": True,
+        "device_online": summary["device_online"],
+        "last_sync_utc": summary["last_sync_utc"],
+        "disk_low": summary["disk_low"],
+    })
+
+
+def create_app(data_dir, *, collector=None, cloud=None):
     async def error(request, exc):
         return response({"ok": False, "message": exc.detail}, exc.status_code)
 
@@ -392,11 +594,14 @@ def create_app(data_dir, *, collector=None):
     routes = [
         Route("/", lambda request: FileResponse(STATIC / "index.html", headers=PRIVATE)),
         Mount("/static", app=StaticFiles(directory=STATIC)),
-        Route("/api/mode", lambda request: response({"public": data_dir is None})),
+        Route("/api/mode", mode_info),
         Route("/api/demo", lambda request: response(demo_data())),
     ]
     if data_dir is None:
-        return Starlette(routes=routes)
+        app = Starlette(routes=routes)
+        app.state.data_dir = None
+        app.state.cloud = None
+        return app
     routes.extend([
         Route("/api/session", session, methods=["GET", "POST", "DELETE"]),
         Route("/api/control/{action}", command, methods=["POST"]),
@@ -404,13 +609,24 @@ def create_app(data_dir, *, collector=None):
         Route("/api/trips/{trip_id}/compare", compare, methods=["POST"]),
         Route("/api/trips/{trip_id}/{view}", read),
     ])
+    if cloud is not None:
+        routes.extend([
+            Route("/api/edge/heartbeat", edge_heartbeat, methods=["POST"]),
+            Route("/api/edge/sync/trip", edge_sync_trip, methods=["POST"]),
+            Route("/api/edge/sync/samples", edge_sync_samples, methods=["POST"]),
+            Route("/api/edge/sync/archive/{trip_id}", edge_archive, methods=["POST"]),
+            Route("/api/edge/commands/{cmd_id}/reply", edge_command_reply, methods=["POST"]),
+        ])
     app = Starlette(routes=routes, exception_handlers={
         HTTPException: error, sqlite3.Error: storage_error, OSError: storage_error, ValueError: storage_error})
     app.state.accounts = Accounts.load(data_dir)
     app.state.data_dir = data_dir
     app.state.collector = collector
+    app.state.cloud = cloud
     app.state.history_lock = Lock()
     app.state.history_cache = {}
+    app.state.archive_inflight_lock = Lock()
+    app.state.archive_inflight = set()
     app.state.login_guard = LoginGuard()
     return app
 
@@ -427,7 +643,10 @@ def main():
     args = parser.parse_args()
     root = args.data_dir.resolve()
     if not args.simulate:
-        uvicorn.run(create_app(None if args.demo_only else root), host=args.host, port=args.port, proxy_headers=False)
+        uvicorn.run(
+            create_app(None if args.demo_only else root),
+            host=args.host, port=args.port, proxy_headers=False,
+        )
         return
     from threading import Thread
     from .collector import Collector
