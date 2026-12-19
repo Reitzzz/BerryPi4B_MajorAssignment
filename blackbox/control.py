@@ -35,6 +35,17 @@ class Command:
     lid_open: bool | None = None
 
 
+def checked_thresholds(thresholds):
+    limits = {"shock_g": (1.5, 16), "tilt_deg": (30, 180), "rise_c": (1.0, 100)}
+    if not isinstance(thresholds, dict) or not thresholds.keys() <= limits.keys():
+        raise Rejected("阈值配置无效")
+    for name, value in thresholds.items():
+        low, high = limits[name]
+        if type(value) not in (int, float) or not low < value <= high:
+            raise Rejected(f"{name} 阈值须大于 {low} 且不超过 {high}")
+    return thresholds
+
+
 def decode_request(raw, accounts):
     if not isinstance(raw, dict):
         raise Rejected("命令必须是 JSON 对象")
@@ -63,14 +74,7 @@ def decode_request(raw, accounts):
         scenario = raw["scenario"]
         if scenario not in ("manual", "demo", "hardware"):
             raise Rejected("未知输入方式")
-        thresholds = raw["thresholds"]
-        limits = {"shock_g": (1.5, 16), "tilt_deg": (30, 180), "rise_c": (1.0, 100)}
-        if not isinstance(thresholds, dict) or not thresholds.keys() <= limits.keys():
-            raise Rejected("阈值配置无效")
-        for name, value in thresholds.items():
-            low, high = limits[name]
-            if type(value) not in (int, float) or not low < value <= high:
-                raise Rejected(f"{name} 阈值须大于 {low} 且不超过 {high}")
+        thresholds = checked_thresholds(raw["thresholds"])
         settings = Settings(receiver_id=raw["receiver_id"], **thresholds)
         return Command(action, actor, trip_id, settings, scenario)
 
