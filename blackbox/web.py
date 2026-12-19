@@ -16,7 +16,8 @@ from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 from starlette.responses import FileResponse, JSONResponse
-from starlette.routing import Route
+from starlette.routing import Mount, Route
+from starlette.staticfiles import StaticFiles
 
 from .accounts import Accounts, SESSION_SECONDS
 from .control import (FIELDS, REQUEST_LIMIT, Rejected, decode_request, encode_request,
@@ -32,6 +33,7 @@ from .storage import (TRIP_ID, can_read_trip, list_trips, load_trip_metadata, op
 
 COOKIE = "blackbox_web"
 LOG = logging.getLogger("blackbox.web")
+STATIC = Path(__file__).with_name("static")
 PRIVATE = {"Cache-Control": "private, no-store"}
 LOGIN_MAX_CONCURRENT = 2
 LOGIN_FAILURE_LIMIT = 10
@@ -388,13 +390,20 @@ def create_app(data_dir, *, collector=None):
         return response({"ok": False, "message": "行程记录暂时不可读"}, 503)
 
     routes = [
+        Route("/", lambda request: FileResponse(STATIC / "index.html", headers=PRIVATE)),
+        Mount("/static", app=StaticFiles(directory=STATIC)),
+        Route("/api/mode", lambda request: response({"public": data_dir is None})),
         Route("/api/demo", lambda request: response(demo_data())),
+    ]
+    if data_dir is None:
+        return Starlette(routes=routes)
+    routes.extend([
         Route("/api/session", session, methods=["GET", "POST", "DELETE"]),
         Route("/api/control/{action}", command, methods=["POST"]),
         Route("/api/trips", history),
         Route("/api/trips/{trip_id}/compare", compare, methods=["POST"]),
         Route("/api/trips/{trip_id}/{view}", read),
-    ]
+    ])
     app = Starlette(routes=routes, exception_handlers={
         HTTPException: error, sqlite3.Error: storage_error, OSError: storage_error, ValueError: storage_error})
     app.state.accounts = Accounts.load(data_dir)
@@ -412,11 +421,13 @@ def main():
     parser.add_argument("--data-dir", type=Path, default=Path("data"))
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8502)
-    parser.add_argument("--simulate", action="store_true", help="显式在本进程启动仿真采集器")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--demo-only", action="store_true", help="只读样例，不访问账号或行程目录")
+    modes.add_argument("--simulate", action="store_true", help="显式在本进程启动仿真采集器")
     args = parser.parse_args()
     root = args.data_dir.resolve()
     if not args.simulate:
-        uvicorn.run(create_app(root), host=args.host, port=args.port, proxy_headers=False)
+        uvicorn.run(create_app(None if args.demo_only else root), host=args.host, port=args.port, proxy_headers=False)
         return
     from threading import Thread
     from .collector import Collector

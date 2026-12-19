@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>BLACKBOX / 01 · 运输黑匣子</title>
+<link rel="stylesheet" href="/static/base.css">
+<link rel="stylesheet" href="/static/site.css">
+<script type="module" src="/static/app.js"></script>
+</head>
+<body>
+<header>
+  <div class="brand"><i></i>BLACKBOX<span>/</span><em>01</em></div>
+  <nav aria-label="工作区">
+    <button id="sim"><i data-i="Radio"></i>现场监测</button>
+    <button id="review" class="on"><i data-i="History"></i>行程回放</button>
+    <button id="archive"><i data-i="Archive"></i>运输档案</button>
+    <button id="lab"><i data-i="Waves"></i>实验</button>
+  </nav>
+  <div class="tools"><span class="source"><b class="dot"></b>模拟数据</span><span class="sep"></span>
+    <button id="export" data-tip="导出原始证据包 ZIP" aria-label="导出原始证据包"><i data-i="Download"></i><span>导出证据</span></button>
+    <button id="info" class="sq" data-tip="行程信息和判定阈值" aria-label="行程信息"><i data-i="Info"></i></button>
+    <button id="account">登录</button>
+  </div>
+</header>
+<main>
+<section class="stage">
+  <div id="viewport">
+    <div class="floor"></div>
+    <canvas id="scene" tabindex="0" aria-label="运输箱三维示意，可拖动旋转或用方向键调整视角"></canvas>
+    <canvas id="leaders" aria-hidden="true"></canvas>
+    <div id="sensors"></div>
+    <div class="corner">
+      <h1><i data-i="Box"></i>箱体姿态</h1>
+      <div class="mono tripid"></div>
+    </div>
+    <div class="mode">
+      <button class="on" id="solid"><i data-i="Box"></i>外观</button>
+      <button id="xray"><i data-i="Scan"></i>透视</button>
+    </div>
+    <div class="viewtools">
+       <button class="sq" id="plus" aria-label="放大" data-tip="放大"><i data-i="Plus"></i></button>
+       <button class="sq" id="minus" aria-label="缩小" data-tip="缩小"><i data-i="Minus"></i></button>
+       <button class="sq" id="reset" aria-label="复位视角" data-tip="复位视角"><i data-i="Focus"></i></button>
+       <button class="sq" id="expand" aria-label="展开视图" data-tip="切换大视图"><i data-i="Maximize"></i></button>
+    </div>
+    <canvas id="axes" width="164" height="152" aria-label="坐标轴"></canvas>
+    <button id="alert" hidden></button>
+    <button id="fresh" hidden>跟随现场</button>
+    <div id="fallback" hidden>三维不可用 · WebGL 未启用</div>
+    <div id="progress" hidden><i></i><span></span></div>
+  </div>
+  <section id="readings">
+    <div class="head"><h2><i data-i="Activity"></i>传感器读数</h2><span id="frame" class="mono"></span></div>
+    <div id="values"></div>
+  </section>
+</section>
+<section id="timeline">
+  <div class="transport">
+    <div class="time"><i data-i="AudioLines"></i><strong class="mono" id="clock"></strong><span class="mono" id="duration"></span></div>
+    <div class="playback">
+      <button id="prev" class="sq" data-tip="上一事件" aria-label="上一事件"><i data-i="SkipBack"></i></button>
+      <button id="back" class="sq" data-tip="上一帧" aria-label="上一帧"><i data-i="StepBack"></i></button>
+      <button id="play" aria-label="播放" data-tip="播放"><i data-i="Play"></i></button>
+      <button id="fwd" class="sq" data-tip="下一帧" aria-label="下一帧"><i data-i="StepForward"></i></button>
+      <button id="next" class="sq" data-tip="下一事件" aria-label="下一事件"><i data-i="SkipForward"></i></button>
+    </div>
+    <div class="options">
+      <button class="sq" id="loop" data-tip="循环回放" aria-label="循环回放" aria-pressed="false"><i data-i="Repeat2"></i></button>
+      <label id="speed"><select id="rate" aria-label="播放速度">
+        <option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option>
+      </select><i data-i="ChevronDown"></i></label>
+      <span class="sep"></span>
+      <button id="events"><i data-i="ListFilter"></i>事件记录 <b>0</b></button>
+    </div>
+  </div>
+  <div class="tracks">
+    <div class="legend"><div><span>时间轴</span><small>SEC</small></div></div>
+    <div class="chart" id="chart" role="slider" aria-label="运输时间轴" tabindex="0" aria-valuemin="0" aria-valuemax="24">
+      <canvas id="wave"></canvas>
+      <div id="flags"></div>
+      <div id="cursor"><div></div></div>
+      <div id="hoverline" hidden><span class="mono"></span></div>
+    </div>
+  </div>
+</section>
+</main>
+<footer>
+ <span id="health"><i data-i="Cpu"></i>输出命令</span>
+ <span id="led"></span><span id="buzz"></span><span id="risk"></span>
+ <span class="tail mono">BX-01 &nbsp; / &nbsp; TRANSPORT RECORDER</span>
+</footer>
+<dialog id="drawer" aria-labelledby="dtitle"><div class="dh"><h2 id="dtitle"></h2><button class="sq" id="close" aria-label="关闭"><i data-i="X"></i></button></div><div id="detail"></div></dialog>
+<div id="tip" hidden></div>
+<div role="status" id="notice" hidden></div>
+</body>
+</html>

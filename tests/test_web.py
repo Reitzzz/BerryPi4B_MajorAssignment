@@ -124,6 +124,13 @@ class WebTests(unittest.TestCase):
             self.assertNotIn("sqlite3", got_err["message"])
             self.assertNotIn("secret.db", got_err["message"])
 
+    def test_public_site(self):
+        app = create_app(None)
+        self.assertEqual({r.path for r in app.routes}, {"/", "/static", "/api/demo", "/api/mode"})
+        self.assertFalse(hasattr(app.state, "accounts"))
+        self.assertEqual(self.fetch("mode"), {"public": False})
+        self.assertEqual(self.fetch("demo")["summary"]["peak_g"], 2.2)
+
     def test_sidecar_revokes_visible_request_and_permit(self):
         ident = "TR-" + uuid4().hex
         path = trip_path(self.app.state.data_dir, ident)
