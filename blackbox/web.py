@@ -402,6 +402,7 @@ def read_record(request, action, params=None):
         return FileResponse(archive, filename=trip["id"] + ".zip", media_type="application/zip", headers=PRIVATE)
     with closing(open_readonly(path)) as db:
         db.execute("BEGIN")
+        # Note: 档案预览有意按需读库不预缓存，长行程统计耗时待树莓派实机验证 — 见 docs/decisions/implemented/architecture/2026-12-15-browser.md
         if action == "preview":
             stats = from_database(db, settings_from_trip(read_trip(db)))
             gap = max(1, (stats.last or 0) // 128)

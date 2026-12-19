@@ -40,6 +40,7 @@ MAX_EDGE_JSON_BYTES = 2 * 1024 * 1024
 MAX_ARCHIVE_BYTES = 128 * 1024 * 1024
 DISK_WARN_BYTES = 512 * 1024 * 1024
 
+# Note: 云端表结构有意单独定义且事件表不带外键，以支持先事件后采样的分级续传，并非重复维护 — 见 docs/decisions/implemented/architecture/2026-12-15-edge-authority.md
 CLOUD_TRIP_SCHEMA = """
 CREATE TABLE trip (
     id TEXT PRIMARY KEY, name TEXT, source TEXT, replayed_utc TEXT,

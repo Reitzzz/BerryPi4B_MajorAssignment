@@ -224,6 +224,7 @@ class DingTalkConfig:
         return [uid for uid, bound in self.user_bindings.items() if bound == actor]
 
 
+# Note: 出站发送与回调验签有意采用自定义桥接 JSON 协议，真实钉钉企业应用 OAuth 与卡片模板适配留待外部账号阶段 — 见 docs/decisions/implemented/feature/2026-12-18-dingtalk-integration.md
 def _default_http_sender(url: str, payload: dict, secret: str | None = None, timeout_s: float = 5.0):
     target = url
     if secret:
