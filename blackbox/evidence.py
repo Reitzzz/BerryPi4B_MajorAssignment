@@ -1,15 +1,24 @@
+import base64
 from collections import Counter
 from dataclasses import asdict
 from datetime import datetime, timezone
 import csv
-from io import TextIOWrapper
+import hashlib
+import html
+import io
+from io import BytesIO, TextIOWrapper
 import json
+from pathlib import Path
 import sqlite3
 from uuid import uuid4
 import zipfile
 
 from .engine import RAW_FIELDS, TripMonitor
-from .monitoring import report_lines as monitoring_lines
+from .monitoring import from_database as monitoring_from_db, report_lines as monitoring_lines
+from .verify import (
+    BOUNDARY_NOTICE, CHAIN_NAME, MANIFEST_NAME, RULE_VERSION, SIGNATURE_NAME,
+    build_event_chain, build_manifest_and_signature, parse_events_csv, serialize_canonical_json,
+)
 
 
 SCHEMA = """
@@ -145,6 +154,213 @@ def render_report(db, trip_id, input_name, input_type, trip_settings, *, include
     return "\n".join(report_lines)
 
 
+def _esc(value) -> str:
+    return html.escape("" if value is None else str(value), quote=True)
+
+
+def render_html_report(db, trip_id, input_name, input_type, trip_settings, *,
+                       include_actors=False, timeline_png_bytes=None, device_key_id=None):
+    """生成完全自包含、无外网依赖、包含监测盲区明细的 HTML 运输记录报告。"""
+    first, last, peak, max_tilt, tmin, tmax, sample_count = db.execute("""
+        SELECT MIN(t_ms), MAX(t_ms), MAX(total_g), MAX(tilt_deg), MIN(temp_c), MAX(temp_c), COUNT(*)
+        FROM samples
+    """).fetchone()
+    counts = Counter(dict(db.execute("SELECT kind, COUNT(*) FROM events GROUP BY kind")))
+    timeline = db.execute(
+        "SELECT id, t_ms, kind, level, detail, parent1, parent2, peak_g, peak_ms FROM events ORDER BY id"
+    ).fetchall()
+    duration_s = (last - first) / 1000 if sample_count else 0.0
+
+    monitor = monitoring_from_db(db, trip_settings)
+    stats = monitor.summary()
+
+    metadata = dict(db.execute("SELECT * FROM trip").fetchone())
+    shipment = {}
+    if metadata.get("shipment_json"):
+        try:
+            parsed_ship = json.loads(metadata["shipment_json"])
+            if isinstance(parsed_ship, dict):
+                shipment = parsed_ship
+        except ValueError:
+            shipment = {}
+
+    blind_rows = []
+    has_any_gap = False
+    for key, label in (("imu", "IMU 姿态/冲击"), ("temperature", "箱内温度"), ("lid", "箱盖开关"), ("button", "签收按钮")):
+        cov = stats["sensors"][key]["coverage"]
+        ratio = "时长不足" if cov is None else f"{cov:.2%}"
+        gaps = monitor.gaps[key]
+        if gaps:
+            has_any_gap = True
+            gap_text = "；".join(f"[{a} ms, {b} ms)（{(b - a) / 1000:.2f} s）" for a, b in gaps)
+        else:
+            gap_text = "无未覆盖盲区"
+        row_cls = " class='warn-row'" if gaps or (cov is not None and cov < 0.99) else ""
+        blind_rows.append(
+            f"<tr{row_cls}><td>{_esc(label)}</td><td class='num'>{_esc(ratio)}</td>"
+            f"<td class='mono'>{_esc(gap_text)}</td></tr>"
+        )
+
+    event_rows = []
+    for eid, t_ms, kind, level, detail, p1, p2, event_peak, peak_t in timeline:
+        parents = f"#{p1}、#{p2}" if p1 is not None else "—"
+        crest = f"{event_peak:.2f} g @ {peak_t / 1000:.2f} s" if event_peak is not None else "—"
+        lvl_cls = "lvl-high" if level == "HIGH" else ("lvl-warn" if level == "WARN" else "lvl-info")
+        event_rows.append(
+            f"<tr><td class='num'>#{eid}</td><td class='num mono'>{t_ms / 1000:.2f} s</td>"
+            f"<td class='mono'>{_esc(kind)}</td><td><span class='badge {lvl_cls}'>{_esc(level)}</span></td>"
+            f"<td>{_esc(parents)}</td><td class='mono'>{_esc(crest)}</td><td>{_esc(detail)}</td></tr>"
+        )
+    if not event_rows:
+        event_rows.append("<tr><td colspan='7' class='muted'>本趟未触发异常或签收事件。</td></tr>")
+
+    grant_section = ""
+    hardware_section = ""
+    if include_actors:
+        grants = db.execute("""
+            SELECT e.id, e.t_ms, e.kind, s.grant_actor
+            FROM events AS e JOIN samples AS s ON s.t_ms = e.t_ms
+            WHERE e.kind IN ('GRANT', 'REJECT', 'GRANT_DENIED') ORDER BY e.id
+        """).fetchall()
+        if grants:
+            g_rows = "".join(
+                f"<tr><td class='num'>#{eid}</td><td class='num mono'>{t_ms / 1000:.2f} s</td>"
+                f"<td class='mono'>{_esc(kind)}</td><td class='mono'>{_esc(actor or '—')}</td></tr>"
+                for eid, t_ms, kind, actor in grants
+            )
+            grant_section = (
+                "<section><h2>开盖授权记录</h2>"
+                "<table><thead><tr><th>事件编号</th><th>行程秒</th><th>结果</th><th>操作账号</th></tr></thead>"
+                f"<tbody>{g_rows}</tbody></table></section>"
+            )
+        if metadata.get("hardware_json"):
+            hw_pretty = json.dumps(json.loads(metadata["hardware_json"]), ensure_ascii=False, indent=2)
+            hardware_section = (
+                "<section><h2>采集配置快照</h2>"
+                "<p class='muted'>声光列记录软件命令，实际灯鸣须结合现场验收；温度交接延迟、覆盖次数和通道缺测原因见 diagnostics.csv。</p>"
+                f"<pre class='code'>{_esc(hw_pretty)}</pre></section>"
+            )
+
+    chart_html = ""
+    if timeline_png_bytes:
+        b64_img = base64.b64encode(timeline_png_bytes).decode("ascii")
+        chart_html = (
+            "<section><h2>行程传感器曲线</h2>"
+            f"<figure><img src='data:image/png;base64,{b64_img}' alt='行程曲线'></figure></section>"
+        )
+
+    rise_text = (
+        "无有效相对温升。"
+        if stats["max_rise_c"] is None
+        else f"最大相对温升 {stats['max_rise_c']:.2f} °C，超阈部分积温 {stats['excess_c_min']:.4f} °C·min。"
+    )
+    blind_banner = (
+        "<div class='callout callout-warn'><strong>监测盲区提示：</strong>本趟存在未覆盖或初始等待/缺测区间，复核风险时须结合下方盲区明细与 diagnostics.csv。</div>"
+        if has_any_gap
+        else "<div class='callout callout-ok'><strong>监测连续性：</strong>本趟首末帧之间各通道未记录未覆盖盲区。</div>"
+    )
+    sig_badge = (
+        f"Ed25519 设备签名（key_id={_esc(device_key_id)}）" if device_key_id else "未附带设备签名"
+    )
+    ship_bits = []
+    if shipment.get("task"):
+        ship_bits.append(f"任务号：{_esc(shipment['task'])}")
+    if shipment.get("instrument"):
+        ship_bits.append(f"仪器：{_esc(shipment['instrument'])}")
+    if shipment.get("notes"):
+        ship_bits.append(f"备注：{_esc(shipment['notes'])}")
+    ship_html = f"<p class='meta'>{' · '.join(ship_bits)}</p>" if ship_bits else ""
+
+    return f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BLACKBOX / 01 运输记录报告 · {_esc(trip_id)}</title>
+<style>
+:root{{--bg:#f5f6f8;--card:#ffffff;--ink:#161c26;--muted:#5c6675;--line:#dde2e9;--warn:#b45309;--warn-bg:#fef3c7;--high:#b91c1c;--high-bg:#fee2e2;--ok:#15803d;--ok-bg:#dcfce7;--accent:#0f4c81}}
+*{{box-sizing:border-box}}
+body{{margin:0;padding:24px;background:var(--bg);color:var(--ink);font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}}
+.wrap{{max-width:1040px;margin:0 auto;display:grid;gap:18px}}
+header,section{{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:18px 22px}}
+header{{border-top:4px solid var(--accent)}}
+h1{{margin:0 0 6px;font-size:21px;letter-spacing:.02em}}
+h2{{margin:0 0 12px;font-size:16px;border-bottom:1px solid var(--line);padding-bottom:6px}}
+.meta{{margin:4px 0;color:var(--muted);font-size:13px}}
+.mono{{font-family:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace}}
+.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px}}
+.kpi{{border:1px solid var(--line);border-radius:8px;padding:10px 12px;background:#fafbfc}}
+.kpi small{{display:block;color:var(--muted);font-size:12px}}
+.kpi strong{{display:block;margin-top:4px;font-size:16px}}
+table{{width:100%;border-collapse:collapse;font-size:13px}}
+th,td{{border-bottom:1px solid var(--line);padding:7px 8px;text-align:left;vertical-align:top}}
+th{{background:#f8fafc;color:var(--muted);font-weight:600}}
+.num{{text-align:right;white-space:nowrap}}
+.warn-row td{{background:#fffbeb}}
+.badge{{display:inline-block;padding:1px 7px;border-radius:999px;font-size:12px;font-weight:600}}
+.lvl-high{{background:var(--high-bg);color:var(--high)}}
+.lvl-warn{{background:var(--warn-bg);color:var(--warn)}}
+.lvl-info{{background:#e0f2fe;color:#0369a1}}
+.callout{{padding:10px 14px;border-radius:8px;margin-bottom:12px;font-size:13px}}
+.callout-warn{{background:var(--warn-bg);color:#78350f;border:1px solid #fcd34d}}
+.callout-ok{{background:var(--ok-bg);color:#14532d;border:1px solid #86efac}}
+figure{{margin:0}}
+figure img{{max-width:100%;height:auto;border:1px solid var(--line);border-radius:6px;display:block}}
+.code{{background:#f8fafc;border:1px solid var(--line);border-radius:6px;padding:10px 12px;overflow:auto;font-size:12px}}
+.muted{{color:var(--muted);font-size:13px}}
+footer{{color:var(--muted);font-size:12px;padding:4px 6px}}
+@media print{{body{{background:#fff;padding:0}}header,section{{break-inside:avoid;border-color:#ccc}}}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <h1>BLACKBOX / 01 · 运输记录报告</h1>
+  <p class="meta mono">行程编号：{_esc(trip_id)} · 来源：{_esc(input_type)} / {_esc(input_name)} · 指定收货人：{_esc(trip_settings.receiver_id)}</p>
+  <p class="meta">记录时长：{duration_s:.2f} s · 采样帧：{sample_count} · 完整性保障：{sig_badge}</p>
+  {ship_html}
+</header>
+<section>
+  <h2>关键指标汇总</h2>
+  <div class="grid">
+    <div class="kpi"><small>已采合加速度峰值</small><strong class="mono">{_esc(reading(peak, 'g'))}</strong></div>
+    <div class="kpi"><small>最大有效倾角</small><strong class="mono">{_esc(reading(max_tilt, '°'))}</strong></div>
+    <div class="kpi"><small>最低 / 最高温度</small><strong class="mono">{_esc(reading(tmin, '°C'))} / {_esc(reading(tmax, '°C'))}</strong></div>
+    <div class="kpi"><small>冲击 / 持续倾斜 / 疑似失重</small><strong class="mono">{counts['SHOCK']} / {counts['TILT']} / {counts['LOW_G']}</strong></div>
+    <div class="kpi"><small>签收请求 / 授权 / 主动拒绝 / 未生效 / 到期</small><strong class="mono">{counts['SIGN_REQUEST']} / {counts['GRANT']} / {counts['REJECT']} / {counts['GRANT_DENIED']} / {counts['REQUEST_EXPIRED']}</strong></div>
+    <div class="kpi"><small>授权开盖 / 无许可开盖 / 初始已开</small><strong class="mono">{counts['OPEN_OK']} / {counts['OPEN_UNAUTH']} / {counts['OPEN_OBSERVED']}</strong></div>
+    <div class="kpi"><small>温升 / 组合告警</small><strong class="mono">{counts['TEMP_RISE']} / {counts['SHOCK_TILT'] + counts['OPEN_TEMP']}</strong></div>
+  </div>
+</section>
+<section>
+  <h2>监测盲区与覆盖率</h2>
+  {blind_banner}
+  <p class="muted">按首末帧之间的有效时长统计；初始等待、通道缺测和失联区间计入未覆盖盲区，末帧后不外推。</p>
+  <table>
+    <thead><tr><th>通道</th><th class="num">有效覆盖率</th><th>未覆盖盲区（行程毫秒，左闭右开）</th></tr></thead>
+    <tbody>{"".join(blind_rows)}</tbody>
+  </table>
+  <p class="meta">累计超倾角：{stats['tilt_ms']} ms · 累计超温升：{stats['rise_ms']} ms · {_esc(rise_text)}</p>
+</section>
+{chart_html}
+<section>
+  <h2>事件时间线</h2>
+  <table>
+    <thead><tr><th class="num">编号</th><th class="num">行程秒</th><th>事件</th><th>级别</th><th>父事件</th><th>已采冲击峰值</th><th>说明</th></tr></thead>
+    <tbody>{"".join(event_rows)}</tbody>
+  </table>
+</section>
+{grant_section}
+{hardware_section}
+<footer>
+  <p>异常仅提示复核风险，仪器损坏与责任归属由相关方结合现场检查判断。{_esc(BOUNDARY_NOTICE)}</p>
+</footer>
+</div>
+</body>
+</html>
+"""
+
+
 class PlotEnvelope:
     """Keep the first, lowest, highest and last point of each time bucket."""
 
@@ -246,18 +462,89 @@ def timeline_figure(db, chart_label, input_type, settings, baseline):
     return fig
 
 
-def make_archive(out, *, csv_db=None, compresslevel=6):
+def _write_and_hash_file(bundle: zipfile.ZipFile, source_path: Path, arcname: str) -> dict:
+    digest = hashlib.sha256()
+    size = 0
+    with source_path.open("rb") as src, bundle.open(arcname, "w", force_zip64=True) as dst:
+        while True:
+            chunk = src.read(65536)
+            if not chunk:
+                break
+            digest.update(chunk)
+            size += len(chunk)
+            dst.write(chunk)
+    return {"name": arcname, "size": size, "sha256": digest.hexdigest()}
+
+
+def _write_and_hash_bytes(bundle: zipfile.ZipFile, data: bytes, arcname: str) -> dict:
+    bundle.writestr(arcname, data)
+    return {"name": arcname, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+
+def make_archive(out, *, csv_db=None, compresslevel=6, trip_id=None,
+                 signing_key=None, key_id=None, rule_version=RULE_VERSION):
     archive = out / "evidence.zip"
+    records = []
+    events_csv_bytes = None
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=compresslevel) as bundle:
-        for filename in ("trip.sqlite", "timeline.png", "report.md"):
-            bundle.write(out / filename, arcname=filename)
+        base_files = ["trip.sqlite", "timeline.png", "report.md"]
+        if (out / "report.html").is_file():
+            base_files.append("report.html")
+        for filename in base_files:
+            records.append(_write_and_hash_file(bundle, out / filename, filename))
         if csv_db is None:
             for name in ("samples.csv", "events.csv", "diagnostics.csv"):
                 if name != "diagnostics.csv" or (out / name).is_file():
-                    bundle.write(out / name, arcname=name)
+                    if name == "events.csv":
+                        events_csv_bytes = (out / name).read_bytes()
+                        records.append(_write_and_hash_bytes(bundle, events_csv_bytes, name))
+                    else:
+                        records.append(_write_and_hash_file(bundle, out / name, name))
         else:
             for table, fields, order in csv_tables(csv_db):
-                with bundle.open(f"{table}.csv", "w", force_zip64=True) as member:
-                    with TextIOWrapper(member, encoding="utf-8-sig", newline="") as stream:
-                        write_table(csv_db, table, fields, order, stream)
+                if table == "events":
+                    buf = BytesIO()
+                    stream = TextIOWrapper(buf, encoding="utf-8-sig", newline="")
+                    write_table(csv_db, table, fields, order, stream)
+                    stream.flush()
+                    events_csv_bytes = buf.getvalue()
+                    stream.detach()
+                    records.append(_write_and_hash_bytes(bundle, events_csv_bytes, "events.csv"))
+                else:
+                    digest = hashlib.sha256()
+                    size = 0
+                    with bundle.open(f"{table}.csv", "w", force_zip64=True) as member:
+                        class _HashingSink(io.RawIOBase):
+                            def writable(self):
+                                return True
+
+                            def write(self, chunk):
+                                nonlocal size
+                                data = bytes(chunk)
+                                digest.update(data)
+                                size += len(data)
+                                member.write(data)
+                                return len(data)
+
+                            def flush(self):
+                                return member.flush()
+
+                            def close(self):
+                                self.flush()
+
+                        with TextIOWrapper(_HashingSink(), encoding="utf-8-sig", newline="") as stream:
+                            write_table(csv_db, table, fields, order, stream)
+                    records.append({"name": f"{table}.csv", "size": size, "sha256": digest.hexdigest()})
+
+        if signing_key is not None and key_id is not None and trip_id is not None:
+            event_rows = parse_events_csv(events_csv_bytes or b"")
+            chain = build_event_chain(trip_id, event_rows)
+            chain_bytes = serialize_canonical_json(chain)
+            records.append(_write_and_hash_bytes(bundle, chain_bytes, CHAIN_NAME))
+            manifest_bytes, sig_bytes = build_manifest_and_signature(
+                trip_id, records, chain,
+                private_key=signing_key, key_id=key_id, rule_version=rule_version,
+            )
+            bundle.writestr(MANIFEST_NAME, manifest_bytes)
+            bundle.writestr(SIGNATURE_NAME, sig_bytes)
     return archive

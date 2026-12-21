@@ -10,6 +10,7 @@ import json
 import logging
 from math import ceil
 from pathlib import Path
+import shutil
 import sqlite3
 from threading import Lock
 from time import monotonic
@@ -23,7 +24,7 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 from .accounts import Accounts, SESSION_SECONDS
-from .cloud import ALLOWED_REMOTE_ACTIONS, MAX_ARCHIVE_BYTES, MAX_EDGE_JSON_BYTES, sha256_bytes
+from .cloud import ALLOWED_REMOTE_ACTIONS, DISK_WARN_BYTES, MAX_ARCHIVE_BYTES, MAX_EDGE_JSON_BYTES, sha256_bytes
 from .control import (FIELDS, REQUEST_LIMIT, Rejected, checked_thresholds, decode_request,
                       encode_request, request as send, sanitize_unavailable_result, socket_path)
 from .engine import Settings, evaluate
@@ -33,6 +34,7 @@ from .monitoring import from_database
 from .replay import inspect_event, rejudge, sampling, window
 from .storage import (TRIP_ID, can_read_trip, list_trips, load_trip_metadata, open_readonly,
                       parse_shipment_json, read_trip, settings_from_trip, trip_path)
+from .verify import read_public_key_pem
 
 
 COOKIE = "blackbox_web"
@@ -262,7 +264,28 @@ async def command(request):
                 action, bool(result.get("outcome_unknown")),
             )
         return response(safe, 503)
+    if action == "status" and result.get("ok"):
+        try:
+            free_bytes = shutil.disk_usage(state.data_dir).free
+            result = dict(result, disk_free_bytes=free_bytes, disk_low=free_bytes < DISK_WARN_BYTES)
+        except OSError:
+            pass
     return response(result, 200 if result["ok"] else 409)
+
+
+def device_public_key(request):
+    actor = require_actor(request)
+    if actor not in ("shipper", "receiver_a"):
+        raise HTTPException(403, "仅发运人与指定收货人可读取设备公钥")
+    state = request.app.state
+    try:
+        pem, key_id = read_public_key_pem(state.data_dir)
+    except FileNotFoundError:
+        msg = "云端未预置设备公钥文件" if state.cloud is not None else "设备签名公钥尚未初始化，请先启动采集进程"
+        raise HTTPException(404, msg) from None
+    except (OSError, ValueError):
+        raise HTTPException(503, "设备公钥文件不可读或格式无效") from None
+    return response({"ok": True, "key_id": key_id, "public_key_pem": pem})
 
 
 def collection(request):
@@ -607,6 +630,7 @@ def create_app(data_dir, *, collector=None, cloud=None, dingtalk=None):
 
     routes = [
         Route("/", lambda request: FileResponse(STATIC / "index.html", headers=PRIVATE)),
+        Route("/verify", lambda request: FileResponse(STATIC / "verify.html", headers=PRIVATE)),
         Mount("/static", app=StaticFiles(directory=STATIC)),
         Route("/api/mode", mode_info),
         Route("/api/demo", lambda request: response(demo_data())),
@@ -619,6 +643,7 @@ def create_app(data_dir, *, collector=None, cloud=None, dingtalk=None):
         return app
     routes.extend([
         Route("/api/session", session, methods=["GET", "POST", "DELETE"]),
+        Route("/api/device/public-key", device_public_key, methods=["GET"]),
         Route("/api/control/{action}", command, methods=["POST"]),
         Route("/api/trips", history),
         Route("/api/trips/{trip_id}/compare", compare, methods=["POST"]),

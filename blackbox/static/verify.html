@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BLACKBOX / 01 · 证据包离线验真</title>
+<style>
+:root{--bg:#f4f6f9;--card:#ffffff;--ink:#161c26;--muted:#5b6575;--line:#dbe1ea;--accent:#0f4c81;--ok:#15803d;--ok-bg:#dcfce7;--warn:#a16207;--warn-bg:#fef3c7;--bad:#b91c1c;--bad-bg:#fee2e2}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+header{background:#111827;color:#f8fafc;padding:14px 24px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header .brand{font-weight:700;letter-spacing:.06em;font-size:15px}
+header .brand em{font-style:normal;color:#60a5fa}
+header a{color:#cbd5e1;text-decoration:none;font-size:13px;border:1px solid #334155;padding:5px 11px;border-radius:6px}
+header a:hover{color:#fff;border-color:#64748b}
+main{max-width:1120px;margin:20px auto;padding:0 18px 36px;display:grid;gap:16px}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:18px 20px}
+h1{margin:0 0 6px;font-size:20px}
+h2{margin:0 0 12px;font-size:15px}
+.sub{margin:0;color:var(--muted);font-size:13px}
+.inputs{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:14px}
+@media (max-width:760px){.inputs{grid-template-columns:1fr}}
+.field{display:flex;flex-direction:column;gap:8px;border:1px dashed #cbd5e1;border-radius:8px;padding:14px;background:#fafbfd}
+.field label{font-weight:600;font-size:13px}
+textarea{width:100%;min-height:92px;padding:8px 10px;border:1px solid var(--line);border-radius:6px;font:12px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace;resize:vertical}
+.actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px;align-items:center}
+button{border:1px solid var(--accent);background:var(--accent);color:#fff;padding:8px 16px;border-radius:7px;font-size:13px;font-weight:600;cursor:pointer}
+button.ghost{background:#fff;color:var(--accent)}
+button:hover{opacity:.92}
+.banner{padding:12px 16px;border-radius:8px;font-weight:600;font-size:14px;border:1px solid var(--line);background:#f8fafc}
+.banner.ok{background:var(--ok-bg);color:#14532d;border-color:#86efac}
+.banner.warn{background:var(--warn-bg);color:#78350f;border-color:#fcd34d}
+.banner.bad{background:var(--bad-bg);color:#7f1d1d;border-color:#fca5a5}
+.cards{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+@media (max-width:860px){.cards{grid-template-columns:1fr}}
+.card{background:var(--card);border:1px solid var(--line);border-top:4px solid #94a3b8;border-radius:10px;padding:14px 16px;display:flex;flex-direction:column;gap:8px}
+.card.ok{border-top-color:var(--ok)}
+.card.warn{border-top-color:var(--warn)}
+.card.bad{border-top-color:var(--bad)}
+.card-head{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.card-title{font-weight:600;font-size:13px}
+.pill{font-size:12px;font-weight:700;padding:2px 8px;border-radius:999px;background:#e2e8f0;color:#334155}
+.card.ok .pill{background:var(--ok-bg);color:var(--ok)}
+.card.warn .pill{background:var(--warn-bg);color:var(--warn)}
+.card.bad .pill{background:var(--bad-bg);color:var(--bad)}
+.card-msg{margin:0;font-size:13px;color:var(--ink)}
+.meta-bar{font:12px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--muted);background:#f8fafc;border:1px solid var(--line);border-radius:8px;padding:10px 12px;word-break:break-all}
+table{width:100%;border-collapse:collapse;font-size:12.5px}
+th,td{border-bottom:1px solid var(--line);padding:7px 8px;text-align:left;vertical-align:top}
+th{background:#f8fafc;color:var(--muted)}
+.mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}
+.num{text-align:right;white-space:nowrap}
+.hash{word-break:break-all;font-size:11.5px;color:#334155}
+.st-ok{color:var(--ok);font-weight:600}
+.st-warn{color:var(--warn);font-weight:600}
+.st-bad{color:var(--bad);font-weight:700}
+.boundary{font-size:12.5px;color:#475569;background:#f8fafc;border-left:3px solid var(--accent);padding:10px 14px;border-radius:4px}
+iframe{width:100%;height:560px;border:1px solid var(--line);border-radius:8px;background:#fff}
+</style>
+<script type="module" src="/static/verify.js"></script>
+</head>
+<body>
+<header>
+  <div class="brand">BLACKBOX / <em>01</em> · 离线证据验真</div>
+  <a href="/">返回监测与回放工作台</a>
+</header>
+<main>
+  <section class="panel">
+    <h1>证据包本地离线验真</h1>
+    <p class="sub">所有 ZIP 解析、SHA-256 摘要、事件哈希链重算与 Ed25519 验签均在浏览器本地完成，证据包与公钥不会上传至任何服务器。</p>
+    <div class="inputs">
+      <div class="field">
+        <label for="zipInput">1. 选择待验证证据包（evidence.zip）</label>
+        <input id="zipInput" type="file" accept=".zip,application/zip">
+        <span class="sub">支持已签名证据包与历史无签名证据包。</span>
+      </div>
+      <div class="field">
+        <label for="keyText">2. 提供包外预先信任的设备公钥（Ed25519 PEM / Hex / Base64）</label>
+        <input id="keyInput" type="file" accept=".pub,.pem,.txt">
+        <textarea id="keyText" placeholder="-----BEGIN PUBLIC KEY-----&#10;...&#10;-----END PUBLIC KEY-----"></textarea>
+      </div>
+    </div>
+    <div class="actions">
+      <button id="runVerify" type="button">执行本地离线验真</button>
+      <button id="fetchPubBtn" class="ghost" type="button">从本机已登录服务填入当前设备公钥</button>
+    </div>
+  </section>
+
+  <div id="overall" class="banner" role="status">请选择证据包与外部预信任公钥后开始验真。</div>
+
+  <section class="cards" aria-label="三项独立验真结果">
+    <article id="cardSig" class="card">
+      <div class="card-head"><span class="card-title">1. 设备签名状态（包外预信任公钥）</span><span class="pill">待检</span></div>
+      <p class="card-msg">尚未执行验真。</p>
+    </article>
+    <article id="cardMembers" class="card">
+      <div class="card-head"><span class="card-title">2. 成员文件完整性（SHA-256 清单）</span><span class="pill">待检</span></div>
+      <p class="card-msg">尚未执行验真。</p>
+    </article>
+    <article id="cardChain" class="card">
+      <div class="card-head"><span class="card-title">3. 事件哈希链连续性（有序重算）</span><span class="pill">待检</span></div>
+      <p class="card-msg">尚未执行验真。</p>
+    </article>
+  </section>
+
+  <div id="metaBox" class="meta-bar" hidden></div>
+
+  <section class="panel">
+    <h2>成员 SHA-256 清单核对明细</h2>
+    <table>
+      <thead><tr><th>成员文件</th><th class="num">字节数</th><th>SHA-256 摘要</th><th>状态</th></tr></thead>
+      <tbody id="memberRows"><tr><td colspan="4" class="sub">尚未读取证据包。</td></tr></tbody>
+    </table>
+  </section>
+
+  <section id="previewWrap" class="panel" hidden>
+    <h2>包内 HTML 报告只读预览（沙箱隔离）</h2>
+    <iframe id="reportFrame" title="包内运输记录报告预览" sandbox=""></iframe>
+  </section>
+
+  <div class="boundary">
+    <strong>验真边界声明：</strong>结案签名仅证明签名后的文件完整性与事件链连续性，不能证明原始传感器测量正确或签名前未被改写。异常仅提示复核风险，仪器损坏与责任归属由人判断。
+  </div>
+</main>
+</body>
+</html>

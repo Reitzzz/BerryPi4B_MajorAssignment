@@ -67,7 +67,7 @@ class TimelineTest(unittest.TestCase):
 
     def test_report_summaries_include_reject_and_expired_counts(self):
         from blackbox.engine import Decision
-        from blackbox.evidence import render_report
+        from blackbox.evidence import render_html_report, render_report
         cfg = Settings(request_ttl_ms=200)
         monitor = TripMonitor(cfg)
         samples = []
@@ -92,4 +92,6 @@ class TimelineTest(unittest.TestCase):
             db.row_factory = sqlite3.Row
             write_replay(db, "summary", "test", monitor, samples)
             md = render_report(db, "TR-summary", "summary", "test", cfg)
+            html = render_html_report(db, "TR-summary", "summary", "test", cfg)
         self.assertIn("2 / 0 / 1 / 1 / 1", md)
+        self.assertIn("2 / 0 / 1 / 1 / 1", html)
