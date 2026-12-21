@@ -1,0 +1,14 @@
+{
+  "base_url": "https://blackbox.example.com",
+  "callback_secret": "REPLACE_WITH_AT_LEAST_32_CHARS_RANDOM_CALLBACK_SECRET",
+  "group_webhook": "https://oapi.dingtalk.com/robot/send?access_token=REPLACE_WITH_GROUP_TOKEN",
+  "group_secret": "REPLACE_WITH_GROUP_ROBOT_SECRET",
+  "card_webhook": "https://api.dingtalk.com/v1.0/card/instances/createAndDeliver",
+  "card_secret": "REPLACE_WITH_CARD_SECRET",
+  "user_bindings": {
+    "DINGTALK_USER_ID_SHIPPER": "shipper",
+    "DINGTALK_USER_ID_RECEIVER_A": "receiver_a"
+  },
+  "test_webhook": null,
+  "enable_experiment_notifications": false
+}

@@ -316,7 +316,9 @@ function account(){
   $('login').onsubmit=run(async e=>{
     e.preventDefault(); const {actor}=await api('session',Object.fromEntries(new FormData(e.target)));
     resetSession(actor);drawer.close();
-    if(actor!=='visitor')await live.open();
+    if(actor!=='visitor'){
+      if(!(await openLinkedTarget()))await live.open();
+    }
   });
 }
 $('account').onclick=account;
@@ -360,7 +362,8 @@ async function showEvent(id,ref=state.trip){
     : '关联采样补传中，暂不可显示局部波形与帧定位';
   const detailPanel=show(title(event),row('事件号','#'+event.id)+row('发生时刻',sec(event.t_ms))+row('记录',event.detail)+
     (event.peak_ms==null?'':row('采样峰值',fixed(event.peak_g)+' g · '+sec(event.peak_ms)))+
-    (hasWave?'<h3>局部合加速度</h3><canvas id="peak"></canvas>':'<p class="muted">'+missingTip+'</p>')+
+    (hasWave?'<h3>局部合加速度</h3><canvas id="peak"></canvas>':'')+
+    (!framesReady?'<p class="muted">'+missingTip+'</p>':'')+
     (parents.length?'<h3>关联事件 · 按时序</h3>'+parents.map(eventRow).join(''):'')+
     button('locate','跳至事件帧','cta')+(event.peak_ms!=null?button('toPeak','定位峰值'):'')+button('allEvents','返回事件记录'));
   stopEventRecovery();
@@ -407,12 +410,14 @@ document.addEventListener('click',run(async e=>{
 }));
 $('export').onclick=()=>{location.href='/api/'+path(state.trip,'evidence')};
 
-$('info').onclick=run(async()=>{
+async function openTripInfo(){
   freeze();
   const trip=state.trip, cfg=trip.settings;
+  const risks=trip.risks||[];
   const n=show('行程信息',row('编号',trip.id)+row('来源',sources[trip.scenario]??trip.source)+
     row('任务',trip.shipment?.task)+row('仪器',trip.shipment?.instrument)+row('备注',trip.shipment?.notes)+
     row('指定收货人',trip.demo?'无':cfg.receiver_id)+
+    (risks.length?'<h3>已同步风险摘要</h3>'+risks.map(r=>`<button data-event="${Number(r.id)}">${title(r)} × ${r.count} ${r.peak_g==null?'':fixed(r.peak_g)+' g'}</button>`).join(''):'')+
     (state.cloud && state.sampleState==='PENDING_SAMPLES'?button('refreshSamples','刷新采样状态','cta'):'')+
     '<h3>本趟阈值</h3>'+row('冲击',cfg.shock_g+' g')+row('持续倾斜',cfg.tilt_deg+'° · '+sec(cfg.tilt_hold_ms))+
     row('温升',cfg.rise_c+' °C')+row('消抖',cfg.debounce_ms+' ms')+
@@ -426,7 +431,8 @@ $('info').onclick=run(async()=>{
       (stats.gaps[k].length?row('未覆盖区间',stats.gaps[k].map(([a,b])=>sec(a)+' 至 '+sec(b)).join('、')):'');
   }).join('')+row('采样峰值',fixed(stats.peak_g)+' g')+row('超角度',sec(stats.tilt_ms))+
     row('超温升',sec(stats.rise_ms))+row('超阈积温',fixed(stats.excess_c_min,4)+' °C·min');
-});
+}
+$('info').onclick=run(openTripInfo);
 async function archive(lab=false,offset=0){
   if(!state.actor)return account();
   freeze();
@@ -511,11 +517,30 @@ async function lab(){
   }
 }
 $('lab').onclick=run(lab);
+function linkedTripId(){
+  return (new URLSearchParams(location.search).get('trip')||'').trim();
+}
+async function openLinkedTarget(){
+  const params=new URLSearchParams(location.search);
+  const tid=(params.get('trip')||'').trim();
+  if(!tid||!state.actor||state.actor==='visitor')return false;
+  const ref={id:tid,lab:false};
+  await loadTrip(ref,null,false);
+  const eid=(params.get('event')||'').trim();
+  if(eid && /^\d+$/.test(eid))await showEvent(+eid,ref);
+  else if(state.sampleState==='PENDING_SAMPLES')await openTripInfo();
+  return true;
+}
 async function init(){
   state.demo=await api('demo');
   const mode=await api('mode');
   state.public=mode.public;
   state.cloud=Boolean(mode.cloud);
-  resetSession(mode.public?null:(await api('session')).actor);
+  const actor=mode.public?null:(await api('session')).actor;
+  resetSession(actor);
+  if(linkedTripId()){
+    if(actor && actor!=='visitor')await openLinkedTarget();
+    else if(!state.public)account();
+  }
 }
 run(init)();

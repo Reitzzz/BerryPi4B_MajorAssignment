@@ -14,8 +14,11 @@ ExecStart=/opt/blackbox/.venv/bin/python -X utf8 -m blackbox.cloud \
     --data-dir /var/lib/blackbox-cloud \
     --host 127.0.0.1 \
     --port 8503 \
+    --device-id pi4b-01 \
     --online-timeout 5 \
     --command-ttl 12
+# 启用钉钉集成时追加（权限 0600，模板见 config/dingtalk.example.json）：
+#   --dingtalk-config /etc/blackbox/dingtalk.json
 Restart=on-failure
 RestartSec=3
 UMask=0077
