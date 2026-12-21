@@ -18,7 +18,11 @@ python -X utf8 -m venv .venv
 .\.venv\Scripts\python.exe -X utf8 -m unittest discover -s tests -v
 ```
 
-## 局域网 Web API
+## 网页工作区
+
+只看 24 秒样例可运行 `python -m blackbox.web --demo-only`，打开 [本机网页](http://127.0.0.1:8502/)。此模式不加载账号或正式记录。Windows 本地交互演练可先运行 `python -m blackbox.accounts --data-dir data` 初始化账号，再执行 `python -m blackbox.web --data-dir data --simulate`。已有账号可直接使用。仿真进程独占所选目录。
+
+发运人登录后进入「现场监测」自检、发运、模拟按键和结案。另一浏览器登录收货人处理申请。拖动时间轴后会暂停跟随，采集继续。「行程回放」可定位其他时间区间。「运输档案」中可切换实验目录。固定样例的「实验」提供 1.8 g 与 2.3 g 的重判和抽样对照。
 
 初始化账号、启动同一数据目录的采集器后，运行 `python -m blackbox.web --data-dir data`。默认绑定 `127.0.0.1:8502`，见[HTTP 接口和权限](docs/系统架构与接口设计.md)。公开样例可通过 `GET /api/demo` 读取。真实行程与审批须登录，生产采集通道要求 Linux。
 

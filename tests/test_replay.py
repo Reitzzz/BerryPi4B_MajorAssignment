@@ -31,6 +31,21 @@ class ReplayTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 window(db, start, end)
 
+    def test_tilt_progress_does_not_restart_at_window_edge(self):
+        db = self.stored(DEMO_SCENARIO.frames())
+        self.assertEqual(window(db, 9000, 10000)["tilt_progress_ms"][-2:], [1980, 2000])
+        self.assertEqual(window(db, 10000, 10000)["tilt_progress_ms"], [2000])
+        self.assertEqual(window(db, 0, 10000)["tilt_progress_ms"][-2:], [1980, 2000])
+        angled = (0.866, 0, 0.5)
+        db = self.stored([Frame(t, (0, 0, 1), lid_open=False) for t in range(0, 1000, 20)] +
+                         [Frame(1000, angled), Frame(1020), Frame(1040, angled), Frame(1160, angled)])
+        self.assertEqual(window(db, 1020, 1160)["tilt_progress_ms"], [0, 40, 0])
+        db = self.stored([Frame(t, (0, 0, 1), lid_open=False) for t in range(0, 980, 20)] +
+                         [Frame(t, angled, lid_open=False) for t in range(980, 3090, 99)] +
+                         [Frame(3090, lid_open=False)])
+        self.assertEqual(window(db, 0, 3090)["tilt_progress_ms"][-1], 2000)
+        self.assertEqual(window(db, 3090, 3090)["tilt_progress_ms"], [2000])
+
     def test_late_peak(self):
         db = self.stored([Frame(0, (0, 0, 2)), Frame(20, (0, 0, 3))])
         result = inspect_event(db, 1)

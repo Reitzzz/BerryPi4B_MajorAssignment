@@ -124,6 +124,13 @@ class WebTests(unittest.TestCase):
             self.assertNotIn("sqlite3", got_err["message"])
             self.assertNotIn("secret.db", got_err["message"])
 
+    def test_public_site(self):
+        app = create_app(None)
+        self.assertEqual({r.path for r in app.routes}, {"/", "/static", "/api/demo", "/api/mode"})
+        self.assertFalse(hasattr(app.state, "accounts"))
+        self.assertEqual(self.fetch("mode"), {"public": False})
+        self.assertEqual(self.fetch("demo")["summary"]["peak_g"], 2.2)
+
     def test_sidecar_revokes_visible_request_and_permit(self):
         ident = "TR-" + uuid4().hex
         path = trip_path(self.app.state.data_dir, ident)
@@ -133,7 +140,7 @@ class WebTests(unittest.TestCase):
             db.execute("INSERT INTO trip VALUES (?, 'x', '{}', 'RUNNING', 300, 1, 6000)", (ident,))
             db.execute("CREATE TABLE samples(t_ms, phase)")
             db.execute("INSERT INTO samples VALUES(400, 'AUTHORIZED')")
-            db.execute("CREATE TABLE events(kind, level, peak_g)")
+            db.execute("CREATE TABLE events(id, kind, level, peak_g)")
         path.with_suffix(".error").write_text("interrupted", encoding="utf-8")
         detail = self.fetch("trips/" + ident + "/detail", "shipper")
         self.assertEqual(detail["latest"]["phase"], "AUTHORIZED")
@@ -142,6 +149,19 @@ class WebTests(unittest.TestCase):
             self.assertIsNone(row["request_ms"])
             self.assertFalse(row["sign_requested"])
             self.assertEqual(row["grant_until_ms"], -1)
+
+    def test_risk_link_selects_highest_peak_then_first_equal_event(self):
+        ident = "TR-" + uuid4().hex
+        path = trip_path(self.app.state.data_dir, ident)
+        path.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("CREATE TABLE trip(id, name, settings_json, status)")
+            db.execute("INSERT INTO trip VALUES (?, 'x', '{}', 'COMPLETED')", (ident,))
+            db.execute("CREATE TABLE samples(t_ms)")
+            db.execute("CREATE TABLE events(id, kind, level, peak_g)")
+            db.executemany("INSERT INTO events VALUES (?, 'SHOCK', 'WARN', ?)", [(1, 2.2), (3, 5.2), (5, 5.2)])
+        detail = self.fetch("trips/" + ident + "/detail", "shipper")
+        self.assertEqual(detail["risks"], [{"kind": "SHOCK", "level": "WARN", "id": 3, "count": 3, "peak_g": 5.2}])
 
     def test_receipt_competition_and_evidence(self):
         ident = "TR-" + uuid4().hex
@@ -180,6 +200,10 @@ class WebTests(unittest.TestCase):
         self.assertEqual(len(window["events"]), 4)
         self.assertEqual(self.fetch(base + "event?id=2", "shipper")["event"]["kind"], "SIGN_REQUEST")
         self.assertEqual(self.fetch(base + "summary", "receiver_a")["peak_g"], 1)
+        preview = self.fetch(base + "preview", "receiver_a")
+        self.assertTrue(preview["ready"])
+        self.assertEqual(preview["points"][0][1], 1)
+        self.fetch(base + "preview", "visitor", status=403)
         self.fetch(base + "compare", "receiver_a", {}, 403)
         self.assertEqual(self.fetch(base + "compare", "shipper", {})["trial"], window["events"])
         self.fetch(base + "evidence", "visitor", status=403)

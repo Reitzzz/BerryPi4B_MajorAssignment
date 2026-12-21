@@ -16,7 +16,8 @@ from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 from starlette.responses import FileResponse, JSONResponse
-from starlette.routing import Route
+from starlette.routing import Mount, Route
+from starlette.staticfiles import StaticFiles
 
 from .accounts import Accounts, SESSION_SECONDS
 from .control import (FIELDS, REQUEST_LIMIT, Rejected, decode_request, encode_request,
@@ -32,6 +33,7 @@ from .storage import (TRIP_ID, can_read_trip, list_trips, load_trip_metadata, op
 
 COOKIE = "blackbox_web"
 LOG = logging.getLogger("blackbox.web")
+STATIC = Path(__file__).with_name("static")
 PRIVATE = {"Cache-Control": "private, no-store"}
 LOGIN_MAX_CONCURRENT = 2
 LOGIN_FAILURE_LIMIT = 10
@@ -324,13 +326,28 @@ def read_record(request, action, params=None):
         return FileResponse(archive, filename=trip["id"] + ".zip", media_type="application/zip", headers=PRIVATE)
     with closing(open_readonly(path)) as db:
         db.execute("BEGIN")
-        if action == "detail":
+        if action == "preview":
+            stats = from_database(db, settings_from_trip(read_trip(db)))
+            gap = max(1, (stats.last or 0) // 128)
+            points = list(map(tuple, db.execute(
+                "SELECT MIN(t_ms), MAX(total_g) FROM samples GROUP BY t_ms / ? ORDER BY MIN(t_ms)", (gap,))))
+            risk = db.execute("SELECT MAX(CASE level WHEN 'HIGH' THEN 2 WHEN 'WARN' THEN 1 ELSE 0 END) FROM events").fetchone()[0]
+            result = {"points": points, "gap": gap * 2, "gaps": any(stats.gaps.values()),
+                      "risk": ["未见风险", "警告", "高风险"][risk or 0],
+                      "ready": trip.get("status") in ("COMPLETED", None) and (path.parent / "evidence.zip").is_file()}
+        elif action == "detail":
             snapshot = dict(read_trip(db))
             if trip.get("status") == "INTERRUPTED":
                 snapshot["status"] = "INTERRUPTED"
             last = db.execute("SELECT * FROM samples ORDER BY t_ms DESC LIMIT 1").fetchone()
-            risks = db.execute("SELECT kind, COUNT(*) AS count, MAX(peak_g) AS peak_g FROM events "
-                               "WHERE level IN ('WARN','HIGH') GROUP BY kind")
+            risks = db.execute("""
+                SELECT kind, id, level, count, peak_g FROM (
+                    SELECT kind, id, level, peak_g,
+                           COUNT(*) OVER (PARTITION BY kind, level) AS count,
+                           ROW_NUMBER() OVER (PARTITION BY kind, level ORDER BY peak_g DESC, id) AS rank
+                    FROM events WHERE level IN ('WARN','HIGH')
+                ) WHERE rank = 1 ORDER BY id
+            """)
             result = brief(snapshot) | {"settings": asdict(settings_from_trip(snapshot)),
                                         "latest": dict(last) if last else None,
                                         "risks": [dict(r) for r in risks]}
@@ -358,7 +375,9 @@ def demo_data():
         db.row_factory = sqlite3.Row
         monitor, samples = evaluate(DEMO_SCENARIO.frames(), Settings())
         write_replay(db, "demo", "synthetic", monitor, samples)
+        stats = from_database(db, monitor.cfg)
         return {"meta": {"id": "DEMO-24", "source": "synthetic", "scenario": "demo"},
+                "summary": stats.summary() | {"gaps": stats.gaps},
                 "cfg": asdict(monitor.cfg), **window(db, 0, 24000),
                 "sampling": sampling(db, 0, 24000), "comparison": rejudge(db, {"shock_g": 2.3})}
 
@@ -371,13 +390,20 @@ def create_app(data_dir, *, collector=None):
         return response({"ok": False, "message": "行程记录暂时不可读"}, 503)
 
     routes = [
+        Route("/", lambda request: FileResponse(STATIC / "index.html", headers=PRIVATE)),
+        Mount("/static", app=StaticFiles(directory=STATIC)),
+        Route("/api/mode", lambda request: response({"public": data_dir is None})),
         Route("/api/demo", lambda request: response(demo_data())),
+    ]
+    if data_dir is None:
+        return Starlette(routes=routes)
+    routes.extend([
         Route("/api/session", session, methods=["GET", "POST", "DELETE"]),
         Route("/api/control/{action}", command, methods=["POST"]),
         Route("/api/trips", history),
         Route("/api/trips/{trip_id}/compare", compare, methods=["POST"]),
         Route("/api/trips/{trip_id}/{view}", read),
-    ]
+    ])
     app = Starlette(routes=routes, exception_handlers={
         HTTPException: error, sqlite3.Error: storage_error, OSError: storage_error, ValueError: storage_error})
     app.state.accounts = Accounts.load(data_dir)
@@ -395,8 +421,29 @@ def main():
     parser.add_argument("--data-dir", type=Path, default=Path("data"))
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8502)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--demo-only", action="store_true", help="只读样例，不访问账号或行程目录")
+    modes.add_argument("--simulate", action="store_true", help="显式在本进程启动仿真采集器")
     args = parser.parse_args()
-    uvicorn.run(create_app(args.data_dir.resolve()), host=args.host, port=args.port, proxy_headers=False)
+    root = args.data_dir.resolve()
+    if not args.simulate:
+        uvicorn.run(create_app(None if args.demo_only else root), host=args.host, port=args.port, proxy_headers=False)
+        return
+    from threading import Thread
+    from .collector import Collector
+    from .storage import own_data_dir, recover_interrupted
+    with own_data_dir(root):
+        collector = Collector(root)
+        app = create_app(root, collector=collector)
+        recover_interrupted(root)
+        recover_interrupted(root / "experiments")
+        worker = Thread(target=collector.run)
+        worker.start()
+        try:
+            uvicorn.run(app, host=args.host, port=args.port, proxy_headers=False)
+        finally:
+            collector.stop.set()
+            worker.join()
 
 
 if __name__ == "__main__":
