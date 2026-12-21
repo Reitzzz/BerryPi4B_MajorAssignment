@@ -571,7 +571,7 @@ class EdgeSyncClient:
             reply_deadline = max(send_deadline, monotonic() + min(self.timeout_s, 3.0))
 
         if result.get("unavailable") or result.get("outcome_unknown"):
-            safe = sanitize_unavailable_result(result)
+            safe = sanitize_unavailable_result(result, action=action, stage="remote_reply")
             if safe.get("message") != result.get("message"):
                 LOG.warning(
                     "边端远程审批回执已脱敏（stage=remote_reply, cmd_id=%s, unknown=%s）",

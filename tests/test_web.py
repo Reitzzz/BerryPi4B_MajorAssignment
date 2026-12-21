@@ -124,6 +124,76 @@ class WebTests(unittest.TestCase):
             self.assertNotIn("sqlite3", got_err["message"])
             self.assertNotIn("secret.db", got_err["message"])
 
+        # 本地非审批命令返回未识别异常时，不得误报“审批服务”或“命令未发出”
+        unrecognized = {
+            "ok": False,
+            "unavailable": True,
+            "outcome_unknown": False,
+            "message": "GPIO hardware failure detail",
+        }
+        with patch("blackbox.web.send", return_value=unrecognized):
+            got_end = self.fetch("control/end", "shipper", {"trip_id": "TR-" + "a1" * 16}, 503)
+            self.assertFalse(got_end["ok"])
+            self.assertNotIn("GPIO hardware failure detail", got_end["message"])
+            self.assertNotIn("命令未发出", got_end["message"])
+            self.assertEqual(got_end["message"], "设备操作失败，请核对当前行程状态")
+
+        from blackbox.control import sanitize_unavailable_result
+        self.assertEqual(
+            sanitize_unavailable_result(unrecognized)["message"],
+            "设备操作失败，请核对当前行程状态",
+        )
+        self.assertEqual(
+            sanitize_unavailable_result(
+                {"ok": False, "unavailable": True, "outcome_unknown": True, "message": "raw"},
+                action="end", stage="local_command",
+            )["message"],
+            "操作执行状态未确认，请核对当前行程状态",
+        )
+        self.assertEqual(
+            sanitize_unavailable_result(
+                {"ok": False, "unavailable": True, "outcome_unknown": False, "message": "raw"},
+                action="grant", stage="cloud_command",
+            )["message"],
+            "审批服务暂时不可用，命令未发出",
+        )
+        self.assertEqual(
+            sanitize_unavailable_result(
+                {"ok": False, "unavailable": True, "message": "raw"},
+                action="grant", stage="cloud_command",
+            )["message"],
+            "审批服务暂时不可用，请核对当前行程状态",
+        )
+
+    def test_end_output_failure_reports_interrupted_without_leaking_or_claiming_unsent(self):
+        collector = self.app.state.collector
+        ident = "TR-" + uuid4().hex
+        self.fetch("control/start", "shipper", {
+            "trip_id": ident, "receiver_id": "receiver_a", "scenario": "manual",
+            "thresholds": {}, "shipment": {"instrument": "示波器", "task": "END-ERR"},
+        })
+        self.wait(lambda: (self.fetch(f"trips/{ident}/detail", "shipper")["latest"] or {}).get("phase") == "ARMED")
+        orig_set = collector.output.set
+
+        def fail_off(mode, *args, **kwargs):
+            if mode == "OFF":
+                raise OSError("GPIO hardware failure detail")
+            return orig_set(mode, *args, **kwargs)
+
+        with patch.object(collector.output, "set", side_effect=fail_off):
+            got = self.fetch("control/end", "shipper", {"trip_id": ident}, 503)
+            self.assertFalse(got["ok"])
+            self.assertTrue(got["unavailable"])
+            self.assertNotIn("GPIO hardware failure detail", got["message"])
+            self.assertNotIn("命令未发出", got["message"])
+            self.assertIn("中断", got["message"])
+            self.assertIn("核对", got["message"])
+            detail = self.wait(
+                lambda: (row := self.fetch(f"trips/{ident}/detail", "shipper")) and row.get("status") == "INTERRUPTED" and row
+            )
+            self.assertEqual(detail["status"], "INTERRUPTED")
+            self.wait(lambda: collector.active is None)
+
     def test_public_site(self):
         app = create_app(None)
         self.assertEqual({r.path for r in app.routes}, {"/", "/verify", "/static", "/api/demo", "/api/mode"})

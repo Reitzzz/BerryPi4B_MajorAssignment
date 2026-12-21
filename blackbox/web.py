@@ -238,7 +238,7 @@ async def command(request):
             or result.get("outcome_unknown")
             or result.get("command_status") == "EXPIRED"
         ):
-            safe = sanitize_unavailable_result(result)
+            safe = sanitize_unavailable_result(result, action=action, stage="cloud_command")
             if safe.get("message") != result.get("message"):
                 LOG.warning(
                     "Web 云端控制回执已脱敏（stage=cloud_command, action=%s, block=%s, unknown=%s）",
@@ -257,7 +257,7 @@ async def command(request):
     except (OSError, ValueError):
         return response({"ok": False, "unavailable": True, "outcome_unknown": True, "message": "采集器未确认，请核对记录"}, 503)
     if result.get("unavailable") or result.get("outcome_unknown"):
-        safe = sanitize_unavailable_result(result)
+        safe = sanitize_unavailable_result(result, action=action, stage="local_command")
         if safe.get("message") != result.get("message"):
             LOG.warning(
                 "Web 本地控制回执已脱敏（stage=local_command, action=%s, unknown=%s）",

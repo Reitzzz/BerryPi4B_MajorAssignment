@@ -221,8 +221,15 @@ class Collector:
             try:
                 self.output.set("OFF")
             except (OSError, RuntimeError) as error:
+                LOG.error("关闭声光失败，行程已按中断收尾（trip_id=%s）：%s", command.trip_id, error)
                 self.active.writer.finish(False, f"关闭声光失败：{error}")
-                raise
+                reply.set_result({
+                    "ok": False,
+                    "unavailable": True,
+                    "outcome_unknown": False,
+                    "message": "关闭声光失败，行程已按中断收尾，请核对当前行程状态",
+                })
+                return
             self.active.writer.finish(True)
             self.active.end_replies.append(reply)
             return

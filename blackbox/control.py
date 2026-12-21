@@ -170,6 +170,7 @@ SAFE_UNAVAILABLE_MESSAGES = frozenset({
     *UNAVAILABLE_REASON_MESSAGES.values(),
     "行程元数据尚未同步，命令未发出",
     "审批服务暂时不可用，命令未发出",
+    "审批服务暂时不可用，请核对当前行程状态",
     "审批服务暂时不可用，请先核对本趟最新记录",
     "审批服务暂时不可用，请稍后重试",
     "设备未在时限内回执，请先核对本趟最新记录",
@@ -178,6 +179,9 @@ SAFE_UNAVAILABLE_MESSAGES = frozenset({
     "远程审批命令发送前已过期，未执行",
     "本地采集器暂不可用，命令未送达",
     "命令超时，请核对行程当前状态",
+    "操作执行状态未确认，请核对当前行程状态",
+    "设备操作失败，请核对当前行程状态",
+    "关闭声光失败，行程已按中断收尾，请核对当前行程状态",
     "采集器未确认，请核对记录",
     "未连接审批执行通道",
     "记录中断，存储服务暂不可用",
@@ -187,8 +191,10 @@ SAFE_UNAVAILABLE_MESSAGES = frozenset({
 })
 
 
-def sanitize_unavailable_result(result: dict) -> dict:
-    """统一收口对外 503 不可用回执：保留全部结构化状态字段，仅输出固定安全文案，避免泄漏底层异常。"""
+def sanitize_unavailable_result(
+    result: dict, *, action: str | None = None, stage: str | None = None,
+) -> dict:
+    """统一收口对外 503 不可用回执：保留全部结构化状态字段，按操作与阶段输出固定安全文案，避免泄漏底层异常或误报未执行。"""
     sanitized = dict(result)
     msg = sanitized.get("message")
     if isinstance(msg, str) and msg in SAFE_UNAVAILABLE_MESSAGES:
@@ -203,10 +209,14 @@ def sanitize_unavailable_result(result: dict) -> dict:
         if msg.startswith("采样中断"):
             sanitized["message"] = "采样中断，采集服务暂不可用"
             return sanitized
+        if msg.startswith("关闭声光失败"):
+            sanitized["message"] = "关闭声光失败，行程已按中断收尾，请核对当前行程状态"
+            return sanitized
     block_reason = sanitized.get("approval_block_reason")
     if isinstance(block_reason, str) and block_reason in UNAVAILABLE_REASON_MESSAGES:
         sanitized["message"] = UNAVAILABLE_REASON_MESSAGES[block_reason]
         return sanitized
+    is_approval = action in ("grant", "reject")
     if sanitized.get("collector_available") is False:
         sanitized["message"] = UNAVAILABLE_REASON_MESSAGES["collector_unavailable"]
     elif sanitized.get("device_offline"):
@@ -214,9 +224,18 @@ def sanitize_unavailable_result(result: dict) -> dict:
     elif sanitized.get("command_status") == "EXPIRED":
         sanitized["message"] = "审批命令在派发前已到期，未发送至设备"
     elif sanitized.get("command_status") == "TIMEOUT" or sanitized.get("outcome_unknown"):
-        sanitized["message"] = "审批执行状态未确认，请先核对本趟最新记录"
+        sanitized["message"] = (
+            "审批执行状态未确认，请先核对本趟最新记录"
+            if is_approval
+            else "操作执行状态未确认，请核对当前行程状态"
+        )
+    elif is_approval:
+        if stage in ("cloud_command", "card_callback", "remote_reply") and sanitized.get("outcome_unknown") is False:
+            sanitized["message"] = "审批服务暂时不可用，命令未发出"
+        else:
+            sanitized["message"] = "审批服务暂时不可用，请核对当前行程状态"
     else:
-        sanitized["message"] = "审批服务暂时不可用，命令未发出"
+        sanitized["message"] = "设备操作失败，请核对当前行程状态"
     return sanitized
 
 

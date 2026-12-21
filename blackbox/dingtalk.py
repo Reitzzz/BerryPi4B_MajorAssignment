@@ -1315,7 +1315,7 @@ class DingTalkBridge:
             or result.get("outcome_unknown")
             or result.get("command_status") == "EXPIRED"
         ):
-            safe = sanitize_unavailable_result(result)
+            safe = sanitize_unavailable_result(result, action=action, stage="card_callback")
             if safe.get("message") != result.get("message"):
                 LOG.warning(
                     "钉钉卡片审批回执已脱敏（stage=card_callback, trip_id=%s, block=%s, unknown=%s）",
