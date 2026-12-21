@@ -563,19 +563,20 @@ class EvidenceVerifyTests(unittest.TestCase):
         pub_path = id_dir / KEY_DIR_NAME / PUBLIC_KEY_FILE
         priv_bytes = priv_path.read_bytes()
         priv_path.unlink()
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "签名私钥缺失"):
             Collector(id_dir)
         self.assertFalse(priv_path.exists())
         self.assertEqual(pub_path.read_bytes(), pem_orig)
 
         # 2. 私钥存在但公钥被替换成另一个身份或损坏时，同样中止初始化且不静默覆盖
         priv_path.write_bytes(priv_bytes)
+        priv_path.chmod(0o600)
         other_pub = Ed25519PrivateKey.generate().public_key().public_bytes(
             encoding=serialization.Encoding.PEM,
             format=serialization.PublicFormat.SubjectPublicKeyInfo,
         )
         pub_path.write_bytes(other_pub)
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "与本地私钥不匹配"):
             ensure_device_keypair(id_dir)
         self.assertEqual(pub_path.read_bytes(), other_pub)
 
