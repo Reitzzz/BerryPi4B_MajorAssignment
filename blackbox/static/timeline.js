@@ -67,7 +67,39 @@ function trace(c,points,color,gap,y,w,h,range) {
   }
 }
 
-export const current=()=>({frame:frames[idx],temp:temps[idx],frames,events,cfg,first,last});
+export const current=()=>({frame:frames[idx]??null,temp:temps[idx]??null,frames,events,cfg,first,last});
+export function clearWindow(settings,duration=null,eventCount=0) {
+  pause();
+  frames=[]; events=[]; markers=[]; temps=[]; tilts=[]; validTilts=[]; series=[];
+  cfg=settings; idx=0; first=0; last=0;
+  ctxFor($('wave'));
+  $('flags').replaceChildren();
+  for (let ch=0;ch<4;ch++){
+    nums[ch].textContent='—';
+    ctxFor(gauges[ch]);
+    caps[ch].textContent='采样补传中';
+  }
+  $('clock').textContent='00:00.00';
+  $('duration').textContent=duration!=null?'/ '+clock(duration):'/ —';
+  $('frame').textContent='采样补传中';
+  $('cursor').style.left='0%';
+  chart.ariaValueMin='0';
+  chart.ariaValueMax='0';
+  chart.ariaValueNow='0';
+  $('progress').hidden=true;
+  $('alert').hidden=true;
+  $('hoverline').hidden=true;
+  $('risk').textContent='';
+  $('led').innerHTML='<i class="dot" style="background:#91959e;box-shadow:none"></i>待同步';
+  $('buzz').classList.remove('active');
+  $('buzz').innerHTML=icon('VolumeX')+'静音';
+  q('#events b').textContent=String(eventCount??0);
+  if(degraded){
+    if($('fallbackState'))$('fallbackState').textContent='采样补传中 · 行程信息与事件记录可先查阅';
+  }else{
+    model({t_ms:0,total_g:1,tilt_deg:0,lid_open:false,button_pressed:false,phase:'ARMED',led:'OFF',buzzer:0},true,{cfg:settings,lastTilt:0});
+  }
+}
 export function replaceWindow(data,settings,t,duration) {
   pause();
   frames=data.samples;
@@ -213,12 +245,13 @@ function play(){
   raf=requestAnimationFrame(tick);
 }
 export function seek(t) {
+  if(!frames.length)return;
   pause(); chart.dispatchEvent(new Event('scrub'));
   refresh(indexAt(t),true);
 }
-function step(d){seek(frames[idx+d]?.t_ms??(d>0?last:first))}
-$('prev').onclick=()=>seek(markers.findLast(e=>e.t_ms<frames[idx].t_ms)?.t_ms??first);
-$('next').onclick=()=>seek(markers.find(e=>e.t_ms>frames[idx].t_ms)?.t_ms??last);
+function step(d){if(!frames.length)return;seek(frames[idx+d]?.t_ms??(d>0?last:first))}
+$('prev').onclick=()=>{if(!frames.length)return;seek(markers.findLast(e=>e.t_ms<frames[idx].t_ms)?.t_ms??first)};
+$('next').onclick=()=>{if(!frames.length)return;seek(markers.find(e=>e.t_ms>frames[idx].t_ms)?.t_ms??last)};
 $('back').onclick=()=>step(-1); $('fwd').onclick=()=>step(1);
 $('play').onclick=()=>playing?pause():play();
 $('rate').onchange=()=>{if(playing)play()};
@@ -233,11 +266,12 @@ const point=e=>{
   return Math.max(0,Math.min(1,(e.clientX-b.left)/b.width));
 };
 chart.onpointerdown=e=>{
-  if(e.target.closest('button'))return;
+  if(!frames.length||e.target.closest('button'))return;
   e.preventDefault(); chart.focus({preventScroll:true}); chart.setPointerCapture(e.pointerId);
   $('hoverline').hidden=true; seek(first+point(e)*(last-first));
 };
 chart.onpointermove=e=>{
+  if(!frames.length)return;
   const ratio=point(e), t=first+ratio*(last-first);
   if(chart.hasPointerCapture(e.pointerId)){seek(t);return}
   const line=$('hoverline');
@@ -249,8 +283,9 @@ chart.onpointerleave=()=>{$('hoverline').hidden=true};
 document.addEventListener('keydown',e=>{
   if($('drawer').open || e.target.matches('select,input'))return;
   if(e.key==='Escape'&&document.body.classList.contains('expanded'))$('expand').click();
+  if(!frames.length)return;
   if(e.code==='Space'&&!e.target.closest('button')){e.preventDefault();$('play').click()}
   if(['ArrowRight','ArrowLeft'].includes(e.key)){e.preventDefault();step((e.key==='ArrowRight'?1:-1)*(e.shiftKey?50:1))}
   if(e.target===chart&&['End','Home'].includes(e.key)){e.preventDefault();seek(e.key==='End'?last:first)}
 });
-new ResizeObserver(()=>{draw();refresh(idx,true)}).observe(chart);
+new ResizeObserver(()=>{if(!frames.length)return;draw();refresh(idx,true)}).observe(chart);

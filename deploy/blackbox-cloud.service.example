@@ -1,0 +1,26 @@
+[Unit]
+Description=BLACKBOX / 01 Cloud Replica & Remote Approval Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=blackbox
+Group=blackbox
+WorkingDirectory=/opt/blackbox
+# 在该文件中设置 BLACKBOX_EDGE_SECRET=<至少32字符随机密钥>，权限 0600，切勿入库
+EnvironmentFile=/etc/blackbox/cloud.env
+ExecStart=/opt/blackbox/.venv/bin/python -X utf8 -m blackbox.cloud \
+    --data-dir /var/lib/blackbox-cloud \
+    --host 127.0.0.1 \
+    --port 8503 \
+    --online-timeout 5 \
+    --command-ttl 12
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

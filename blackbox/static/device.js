@@ -6,18 +6,47 @@ const stimuli={shock:'冲击',tilt:'倾斜',warm:'温升',open:'开盖',imu_lost
 const id=()=>'TR-'+Array.from(crypto.getRandomValues(new Uint8Array(16)),x=>x.toString(16).padStart(2,'0')).join('');
 
 export function device({api,path,state,loadTrip,account,show,visible,row,button,run,notice,esc,drawer,freeze}){
-  let panel, busy=false, key, lastCommit, changedAt, connection, lastSeen, checking=false, dispatchTripId=null;
+  let panel, busy=false, key, lastCommit, changedAt, connection, lastSeen, validUntil=0, lastOnlineTimeout=5000, checking=false, dispatchTripId=null, cloudOffline=false;
   const control=(action,data={})=>api('control/'+action,data);
   const active=()=>visible(panel);
   const shipper=()=>state.actor==='shipper';
+  const cloudReasons={
+    device_offline:'设备失联 · 云端已暂停远程审批',
+    collector_unavailable:'设备本地采集器暂不可用 · 云端已暂停远程审批',
+    metadata_unavailable:'行程元数据暂不可用，远程审批已暂停',
+    monitoring_stalled:'采集进度停顿，远程审批已暂停',
+    sync_lagging:'远程同步滞后，等待元数据追平',
+    events_incomplete:'风险事件摘要同步中，远程审批已暂停',
+    version_mismatch:'申请或风险版本正在同步，请稍候',
+    trip_not_running:'该行程已结束',
+  };
+  const snapshotExpired=(now=performance.now())=>state.cloud?(!validUntil||now>validUntil):(!lastSeen||now-lastSeen>2500);
   function waiting(message){
     if(active()){
-      key=null;
+      key=null; validUntil=0;
       $('operating').textContent=message;
       $('actions').replaceChildren();
     }
   }
   function idle(status){
+    validUntil=0;
+    if(state.cloud){
+      key=null;
+      const collectorDown=Boolean(status.device_online && status.collector_available===false);
+      $('operating').innerHTML=row('通道','云端远程副本')+
+        row('设备状态',!status.device_online?'失联 · 远程审批已暂停':collectorDown?'在线 · 采集器暂不可用':'在线')+
+        row('最后同步',status.last_sync_utc||'尚未同步')+
+        (status.metadata_unavailable?row('状态提示',status.message||'行程元数据暂不可用，请稍后重试'):'')+
+        (status.disk_low?row('存储预警','设备磁盘余量偏低'):'');
+      $('actions').textContent=status.metadata_unavailable
+        ?'行程元数据暂不可用，已暂停远程审批'
+        :(!status.device_online
+          ?'设备已失联，云端暂停远程审批；历史记录仍可只读查阅'
+          :(collectorDown
+            ?'设备本地采集器暂不可用，云端已暂停远程审批；历史记录仍可只读查阅'
+            :'暂无活跃行程（发运与结案仅限现场局域网）'));
+      return;
+    }
     const sim=status.mode==='simulator';
     $('operating').innerHTML=row('设备',sim?'本地仿真':'树莓派 · 硬件')+row('箱盖',status.lid_closed?'确认闭合':'尚未合盖');
     if(!shipper()){key='idle-nonshipper:'+state.actor;$('actions').textContent='暂无待签收任务';return}
@@ -62,7 +91,7 @@ export function device({api,path,state,loadTrip,account,show,visible,row,button,
   }
   async function submit(action,data){
     if(busy || !active())return;
-    if(performance.now()-lastSeen>2500){waiting('设备信息过期，正在核对');return}
+    if(snapshotExpired()){waiting(state.cloud?'远程状态已过期，正在重新核对':'设备信息过期，正在核对');return}
     busy=true;
     const origin=panel;
     q('#detail .error').textContent='';
@@ -87,7 +116,11 @@ export function device({api,path,state,loadTrip,account,show,visible,row,button,
     }catch(error){
       if(visible(origin)){
         $('reply').textContent='';
-        restoreButtons(prevDisabled);
+        if((action==='grant'||action==='reject') && error.outcome_unknown){
+          waiting('设备未在时限内回执，请先核对本趟最新记录');
+        }else{
+          restoreButtons(prevDisabled);
+        }
         if(action==='start'){
           const ref={id:data.trip_id,lab:data.scenario==='experiment'};
           if(error.code==='trip_id_conflict'){
@@ -129,7 +162,9 @@ export function device({api,path,state,loadTrip,account,show,visible,row,button,
     const high=risks.some(r=>r.level==='HIGH');
     $('operating').innerHTML=row('任务',trip.shipment.task||trip.id.slice(0,11))+row('仪器',trip.shipment.instrument)+
       row('来源',({manual:'手动仿真',hardware:'硬件',demo:'固定剧本',experiment:'隔离实验'})[m.scenario])+
-      row('最新提交',sec(last_t_ms))+row('最高风险',high?'高风险':risks.length?'警告':'未见风险')+
+      row('最新提交',sec(last_t_ms))+
+      (state.cloud&&!trip.latest?row('采样同步','采样补传中（审批依据已就绪）'):'')+
+      row('最高风险',high?'高风险':risks.length?'警告':'未见风险')+
       row('签收',grant>0?'一次许可剩余 '+sec(grant):remaining>0?'申请剩余 '+sec(remaining):'暂无有效申请');
     $('diagnostics').innerHTML=Object.entries(m.sensors).map(([k,v])=>
       row(channels[k],health[v.state]+' · '+sec(v.last_ms))).join('')+
@@ -146,7 +181,7 @@ export function device({api,path,state,loadTrip,account,show,visible,row,button,
       if(risk_ms!=null)html+='<label><input type="checkbox" id="ack"> 已核对本趟风险</label>';
       html+=button('grant','允许开盖一次 · 30 秒','cta')+button('reject','拒绝本次申请');
     }
-    if(shipper()){
+    if(shipper()&&!state.cloud){
       if(m.scenario==='manual')html+=button('request','模拟现场按键')+'<div class="row">'+button('up','模拟开盖')+button('down','模拟合盖')+'</div>';
       if(ref.lab)html+=Object.keys(stimuli).map(k=>button(k,stimuli[k])).join('');
       html+=button('end','结束运输并归档');
@@ -174,25 +209,55 @@ export function device({api,path,state,loadTrip,account,show,visible,row,button,
     try{
       const status=await control('status'), m=status.monitoring;
       if(busy||origin!==panel||state.revision!==revision)return;
+      if(state.cloud){
+        if(typeof status.online_timeout_ms==='number' && status.online_timeout_ms>0){
+          lastOnlineTimeout=status.online_timeout_ms;
+        }
+        if(typeof status.approval_valid_for_ms!=='number'){
+          throw Error('云端状态字段缺失，请刷新页面');
+        }
+        if(!status.device_online){
+          cloudOffline=true; lastSeen=sent; validUntil=0;
+          if(active()){$('diagnostics').replaceChildren();idle(status)}
+          if(state.following)$('health').textContent='设备失联 · 云端已暂停远程审批';
+          return;
+        }
+      }
+      cloudOffline=false;
       if(!m){
-        if(performance.now()-sent>2500)throw Error('设备状态已过期');
+        const timeoutMs=state.cloud?Math.max(2500,lastOnlineTimeout):2500;
+        if(performance.now()-sent>timeoutMs)throw Error(state.cloud?'远程状态已过期':'设备状态已过期');
         if(active()){$('diagnostics').replaceChildren();idle(status)}
-        if(state.following)await loadTrip(state.trip,state.trip.last_t_ms,false);
+        if(state.following)await loadTrip(state.trip,state.trip.last_t_ms??null,false);
         lastSeen=sent;
+        validUntil=state.cloud?(sent+Math.max(0,status.approval_valid_for_ms)):(sent+2500);
         return;
       }
       const ref={id:m.trip_id,lab:m.scenario==='experiment'};
       const trip=await api(path(ref,'detail'));
       if(busy||origin!==panel||state.revision!==revision)return;
       connection=ref;
-      const now=performance.now(), stamp=ref.id+'/'+trip.last_t_ms;
-      if(lastCommit!==stamp){changedAt=now;lastCommit=stamp}
-      if(now-changedAt>2500 || trip.status!=='RUNNING' || !trip.latest || m.t_ms-trip.last_t_ms>2500)throw Error('采集提交停顿，审批已暂停');
-      if(now-sent>2500)throw Error('设备状态已过期');
-      lastSeen=sent;
+      const now=performance.now();
+      if(state.cloud){
+        if(status.approval_block_reason && status.approval_block_reason!=='request_expired'){
+          throw Error(cloudReasons[status.approval_block_reason]||'远程同步滞后，审批已暂停');
+        }
+        if(trip.status!=='RUNNING')throw Error('该行程已结束');
+        const deadline=sent+Math.max(0,status.approval_valid_for_ms);
+        if(now>deadline)throw Error('远程状态已过期，正在重新核对');
+        validUntil=deadline;
+        lastSeen=sent;
+      }else{
+        const stamp=ref.id+'/'+trip.last_t_ms;
+        if(lastCommit!==stamp){changedAt=now;lastCommit=stamp}
+        if(now-changedAt>2500 || trip.status!=='RUNNING' || !trip.latest || m.t_ms-trip.last_t_ms>2500)throw Error('采集提交停顿，审批已暂停');
+        if(now-sent>2500)throw Error('设备状态已过期');
+        validUntil=sent+2500;
+        lastSeen=sent;
+      }
       if(active()){
         if(state.trip.id!==ref.id)await loadTrip(ref,null,true);
-        if(performance.now()-sent>2500)throw Error('设备状态已过期');
+        if(snapshotExpired())throw Error(state.cloud?'远程状态已过期':'设备状态已过期');
         if(active()&&!busy&&state.trip.id===ref.id)running(m,trip,ref);
       }else if(state.following){
         if(state.trip.id!==ref.id)freeze();
@@ -201,18 +266,27 @@ export function device({api,path,state,loadTrip,account,show,visible,row,button,
     }catch(error){
       if(!busy && origin===panel){
         waiting(error.message);
-        if(state.following)$('health').textContent='现场失联 · 等待恢复';
+        if(state.following)$('health').textContent=state.cloud?error.message:'现场失联 · 等待恢复';
       }
     }finally{checking=false}
   }
-  setInterval(()=>{
-    if(active()&&!busy&&lastSeen && performance.now()-lastSeen>2500)waiting('数据过期，暂停操作');
-    if(state.following && performance.now()-lastSeen>2500)$('health').textContent='现场失联 · 等待恢复';
-    poll();
-  },900);
+  function schedulePoll(){
+    const step=state.cloud?Math.min(900,Math.max(250,Math.floor(lastOnlineTimeout/3))):900;
+    setTimeout(()=>{
+      const now=performance.now();
+      if(!cloudOffline && active()&&!busy&&lastSeen && snapshotExpired(now)){
+        waiting(state.cloud?'远程同步滞后，审批已暂停':'数据过期，暂停操作');
+      }
+      if(!cloudOffline && state.following && lastSeen && snapshotExpired(now)){
+        $('health').textContent=state.cloud?'远程同步滞后 · 等待恢复':'现场失联 · 等待恢复';
+      }
+      poll().finally(schedulePoll);
+    },step);
+  }
+  schedulePoll();
   async function open(){
     if(!state.actor)return account();
-    key=null; lastSeen=null;
+    key=null; lastSeen=null; validUntil=0;
     panel=show(shipper()?'现场监测':'签收任务','<div id="operating">正在连接设备…</div><p role="status" class="accent" id="reply"></p><div id="actions"></div><div id="diagnostics"></div>');
     await poll();
   }
