@@ -30,7 +30,8 @@ def add_storage_options(parser):
 
 
 def scenario_name(scenario):
-    return {"demo": "固定行程回放", "manual": "手动仿真", "hardware": "传感器实测"}[scenario]
+    return {"demo": "固定行程回放", "manual": "手动仿真", "hardware": "传感器实测",
+            "experiment": "隔离实验"}[scenario]
 
 
 def scenario_from_trip(trip):
