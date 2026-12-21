@@ -1554,12 +1554,24 @@ class CloudCoreTests(unittest.TestCase):
             a3 = client._get_accounts()
             self.assertEqual(mock_load.call_count, 2)
             self.assertIsNot(a1, a3)
-            # 模拟 st_mode/st_ino 变化（五元组缓存键失效）并确认仍能为远程命令签发独立令牌
-            fake_stat = os.stat_result((
-                st.st_mode ^ 0o004, st.st_ino + 1, st.st_dev, st.st_nlink,
-                st.st_uid, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime,
-            ))
-            with patch.object(Path, "stat", return_value=fake_stat):
+            # 模拟同大小、同纳秒 mtime、更换 inode（五元组缓存键失效）并确认仍能为远程命令签发独立令牌
+            from types import SimpleNamespace
+            st_after = acc_file.stat()
+            orig_stat = Path.stat
+            fake_stat = SimpleNamespace(
+                st_dev=st_after.st_dev,
+                st_ino=st_after.st_ino + 1,
+                st_mode=st_after.st_mode,
+                st_mtime_ns=st_after.st_mtime_ns,
+                st_size=st_after.st_size,
+            )
+
+            def stat_replace(self_path, *args, **kwargs):
+                if self_path == acc_file:
+                    return fake_stat
+                return orig_stat(self_path, *args, **kwargs)
+
+            with patch.object(Path, "stat", autospec=True, side_effect=stat_replace):
                 a4 = client._get_accounts()
             self.assertEqual(mock_load.call_count, 3)
             self.assertIsNot(a3, a4)
@@ -1735,7 +1747,6 @@ class CloudCoreTests(unittest.TestCase):
         # 初始 5000 + 第 1 批(5100) + 第 2 批(5200) + 第 3 批失败后 finally 仍刷新(5300)
         self.assertEqual(act_meta_hits, [5000, 5100, 5200, 5300])
 
-
     def test_partial_two_db_commit_retry_keeps_events_incomplete_and_blocks_approval(self):
         """trip.sqlite 提交成功但 trip_sync 写入失败后，同版本重试不得从旧内存版本继承 events_complete=True。"""
         store = CloudStore(self.cloud_dir, self.secret, online_timeout_s=5.0)
@@ -1838,6 +1849,59 @@ class CloudCoreTests(unittest.TestCase):
         st_done = store.status_for_actor("receiver_a")
         self.assertIsNone(st_done["approval_block_reason"])
         self.assertGreater(st_done["approval_valid_for_ms"], 0)
+
+    def test_accounts_cache_rejects_posix_world_readable_mode_and_recovers(self):
+        """POSIX 下 accounts.json 权限从 0600 改为 0604（其余 stat 字段不变）须拒绝加载，恢复 0600 后可用。"""
+        import os
+        from types import SimpleNamespace
+        from blackbox import accounts as accounts_mod
+        from blackbox.accounts import Accounts, create_accounts
+
+        class FakePosixOs:
+            name = "posix"
+
+            def __getattr__(self, attr):
+                return getattr(os, attr)
+
+        create_accounts(self.edge_dir, {
+            "shipper": "shipper-pass-01", "receiver_a": "receiver-pass-01", "visitor": "visitor-pass-01",
+        })
+        acc_file = self.edge_dir / "accounts.json"
+        base_st = acc_file.stat()
+        orig_stat = Path.stat
+        current_mode = {"value": 0o100600}
+
+        def stat_with_mode(self_path, *args, **kwargs):
+            if self_path == acc_file:
+                return SimpleNamespace(
+                    st_dev=base_st.st_dev,
+                    st_ino=base_st.st_ino,
+                    st_mode=current_mode["value"],
+                    st_mtime_ns=base_st.st_mtime_ns,
+                    st_size=base_st.st_size,
+                )
+            return orig_stat(self_path, *args, **kwargs)
+
+        client = EdgeSyncClient(self.edge_dir, "http://cloud.local", "pi4b-01", self.secret)
+        with (
+            patch.object(accounts_mod, "os", FakePosixOs()),
+            patch.object(Path, "stat", autospec=True, side_effect=stat_with_mode),
+            patch.object(Accounts, "load", wraps=Accounts.load) as mock_load,
+        ):
+            loaded = client._get_accounts()
+            self.assertEqual(mock_load.call_count, 1)
+
+            current_mode["value"] = 0o100604
+            with self.assertRaisesRegex(ValueError, "仅允许运行用户读写"):
+                client._get_accounts()
+            self.assertEqual(mock_load.call_count, 2)
+
+            current_mode["value"] = 0o100600
+            self.assertIs(client._get_accounts(), loaded)
+            fresh = EdgeSyncClient(self.edge_dir, "http://cloud.local", "pi4b-01", self.secret)
+            self.assertIsNot(fresh._get_accounts(), loaded)
+            self.assertEqual(mock_load.call_count, 3)
+
 
 if __name__ == "__main__":
     unittest.main()

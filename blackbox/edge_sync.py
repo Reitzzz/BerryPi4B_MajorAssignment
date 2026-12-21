@@ -206,7 +206,7 @@ class EdgeSyncClient:
         self._executed_lock = Lock()
         self._executed_cmds: set[str] = set()
         self._accounts_lock = Lock()
-        self._accounts_cache: tuple[tuple[int, int] | None, Accounts] | None = None
+        self._accounts_cache: tuple[tuple[int, int, int, int, int] | None, Accounts] | None = None
         self._history_cursor = 0
 
     def _load_cursor(self) -> dict:
