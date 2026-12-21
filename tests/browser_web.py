@@ -161,6 +161,59 @@ def check_no_webgl(browser, url, errors):
     lost_page.close()
 
 
+def check_hardware_ui(browser, server, errors):
+    """核对硬件模式下现场监测只提供实物采集且不显示仿真操作。"""
+    import json
+    ctx = browser.new_context(viewport={"width": 1280, "height": 800})
+    page = ctx.new_page()
+    page.set_default_timeout(6000)
+    page.on("pageerror", lambda error: errors.append(f"hardware-ui: {error}"))
+    page.goto(f"http://127.0.0.1:{server.port}/")
+    page.click("#account")
+    page.select_option("select[name=actor]", "shipper")
+    page.fill("input[name=password]", server.passwords["shipper"])
+    lid_state = {"closed": False}
+    page.route("**/api/control/status", lambda route: route.fulfill(
+        status=200, content_type="application/json",
+        body=json.dumps({"ok": True, "mode": "hardware", "lid_closed": lid_state["closed"]})))
+    submitted = []
+    def reject_start(route):
+        submitted.append(json.loads(route.request.post_data or "{}"))
+        route.fulfill(status=409, content_type="application/json",
+                      body=json.dumps({"ok": False, "code": "lid_not_closed", "message": "箱盖尚未确认闭合"}))
+    page.route("**/api/control/start", reject_start)
+    page.click("#login button")
+    expect(page.locator("#dispatch select[name=scenario]")).to_have_value("hardware")
+    expect(page.locator("#dispatch select[name=scenario] option")).to_have_count(1)
+    expect(page.locator("#dispatch select[name=scenario] option")).to_contain_text("实物采集")
+    expect(page.locator("#operating")).to_contain_text("尚未合盖")
+    expect(page.locator("#check")).to_be_visible()
+    expect(page.locator("#shut")).to_have_count(0)
+    # 填写自定义任务配置后提交失败（409），验证输入保留、箱盖状态独立刷新且重提复用原配置与 trip_id
+    page.fill("#dispatch input[name=task]", "HW-KEEP-01")
+    page.fill("#dispatch input[name=instrument]", "高精度陀螺仪")
+    page.fill("#dispatch input[name=notes]", "合盖后直接重提")
+    page.fill("#dispatch input[name=shock]", "2.4")
+    page.fill("#dispatch input[name=tilt]", "42")
+    page.fill("#dispatch input[name=rise]", "3.5")
+    page.click("#dispatch button")
+    expect(page.locator("#detail .error")).to_contain_text("箱盖尚未确认闭合")
+    expect(page.locator("#dispatch button")).to_be_enabled()
+    expect(page.locator("#dispatch input[name=task]")).to_have_value("HW-KEEP-01")
+    expect(page.locator("#dispatch input[name=instrument]")).to_have_value("高精度陀螺仪")
+    expect(page.locator("#dispatch input[name=notes]")).to_have_value("合盖后直接重提")
+    lid_state["closed"] = True
+    expect(page.locator("#operating")).to_contain_text("确认闭合")
+    expect(page.locator("#dispatch input[name=task]")).to_have_value("HW-KEEP-01")
+    page.click("#dispatch button")
+    expect(page.locator("#detail .error")).to_contain_text("箱盖尚未确认闭合")
+    assert len(submitted) == 2 and submitted[0]["scenario"] == "hardware", submitted
+    assert submitted[0]["trip_id"] == submitted[1]["trip_id"], submitted
+    assert submitted[1]["shipment"] == {"task": "HW-KEEP-01", "instrument": "高精度陀螺仪", "notes": "合盖后直接重提"}
+    assert submitted[1]["thresholds"] == {"shock_g": 2.4, "tilt_deg": 42, "rise_c": 3.5}
+    ctx.close()
+
+
 def run(server, browser, screens):
     errors = []
     url = f"http://127.0.0.1:{server.port}/"
@@ -1014,6 +1067,10 @@ if __name__ == "__main__":
             browser = pw.chromium.launch(channel=args.channel)
             try:
                 run(server, browser, args.screens)
+                hw_errors = []
+                check_hardware_ui(browser, server, hw_errors)
+                if hw_errors:
+                    raise AssertionError(hw_errors)
                 cloud_errors = []
                 check_cloud_mode(browser, cloud_errors)
                 check_offline_verify(browser, server, cloud_errors)

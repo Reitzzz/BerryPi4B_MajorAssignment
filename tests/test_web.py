@@ -4,7 +4,7 @@ from pathlib import Path
 import socket
 from tempfile import TemporaryDirectory
 from threading import Thread
-from time import monotonic, sleep
+from time import monotonic, sleep, time as wall_clock
 from concurrent.futures import ThreadPoolExecutor
 import unittest
 from uuid import uuid4
@@ -149,6 +149,67 @@ class WebTests(unittest.TestCase):
             self.assertIsNone(row["request_ms"])
             self.assertFalse(row["sign_requested"])
             self.assertEqual(row["grant_until_ms"], -1)
+
+    def test_evidence_download_authorization_and_status_boundaries(self):
+        data_dir = self.app.state.data_dir
+        ident = "TR-" + uuid4().hex
+        path = trip_path(data_dir, ident)
+        path.parent.mkdir(parents=True)
+        archive = path.parent / "evidence.zip"
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("CREATE TABLE trip(id TEXT, name TEXT, settings_json TEXT, status TEXT, "
+                       "scenario TEXT, started_utc TEXT, last_t_ms INTEGER)")
+            db.execute("INSERT INTO trip VALUES (?, 'x', '{\"receiver_id\":\"receiver_a\"}', 'RUNNING', "
+                       "'manual', NULL, NULL)", (ident,))
+        base = f"trips/{ident}/evidence"
+        self.fetch(base, status=401)
+        self.cookies["invalid"] = "blackbox_web=invalid"
+        self.fetch(base, "invalid", status=401)
+        token = self.app.state.accounts.issue_token("shipper", ttl=60)
+        self.cookies["expired"] = f"blackbox_web={token}"
+        with patch("blackbox.accounts.time", return_value=wall_clock() + 3600):
+            self.fetch(base, "expired", status=401)
+        self.fetch("trips/not-a-trip/evidence", "shipper", status=404)
+        self.fetch("trips/TR-" + uuid4().hex + "/evidence", "shipper", status=404)
+        self.fetch(base, "shipper", status=404)
+        archive.write_bytes(b"PK\x03\x04demo")
+        self.fetch(base, "shipper", status=404)
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("UPDATE trip SET status='INTERRUPTED'")
+        self.fetch(base, "shipper", status=404)
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("UPDATE trip SET status='COMPLETED'")
+        self.fetch(base, "visitor", status=403)
+        conn = HTTPConnection("127.0.0.1", self.port, timeout=15)
+        try:
+            conn.request("GET", "/api/" + base, headers={"Cookie": self.cookies["shipper"]})
+            r = conn.getresponse()
+            raw = r.read()
+            self.assertEqual(r.status, 200)
+            self.assertEqual(r.getheader("content-type"), "application/zip")
+            self.assertEqual(r.getheader("cache-control"), "private, no-store")
+            self.assertTrue(raw.startswith(b"PK"))
+        finally:
+            conn.close()
+        self.fetch(base, "receiver_a", status=200)
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("UPDATE trip SET settings_json='{\"receiver_id\":\"receiver_b\"}'")
+        self.fetch(base, "receiver_a", status=404)
+        self.fetch(base, "shipper", status=200)
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("UPDATE trip SET scenario='experiment', settings_json='{\"receiver_id\":\"receiver_a\"}'")
+        self.fetch(base, "receiver_a", status=404)
+        self.fetch(base, "shipper", status=200)
+
+    def test_unreadable_history_is_listed_without_blocking_mode(self):
+        ident = "TR-" + uuid4().hex
+        path = trip_path(self.app.state.data_dir, ident)
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"broken sqlite")
+        trips = self.fetch("trips", "shipper")["trips"]
+        row = next(t for t in trips if t["id"] == ident)
+        self.assertEqual(row["status"], "UNREADABLE")
+        self.assertEqual(self.fetch("control/status", "shipper", {})["mode"], "simulator")
 
     def test_risk_link_selects_highest_peak_then_first_equal_event(self):
         ident = "TR-" + uuid4().hex

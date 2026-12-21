@@ -24,7 +24,7 @@ class LaunchTest(unittest.TestCase):
 
     def test_signals_during_spawn_run_and_cleanup_wait_for_every_child(self):
         for signum in (signal.SIGTERM, signal.SIGINT):
-            for phase in ("collector_spawn", "dashboard_spawn", "running"):
+            for phase in ("collector_spawn", "web_spawn", "running"):
                 with self.subTest(signum=signum, phase=phase):
                     children = [Mock(), Mock()]
                     handlers = {signal.SIGTERM: signal.SIG_DFL, signal.SIGINT: signal.default_int_handler}
@@ -41,7 +41,7 @@ class LaunchTest(unittest.TestCase):
                     def spawn(*args, **kwargs):
                         child = children[len(spawned)]
                         spawned.append(child)
-                        if phase == ("collector_spawn" if len(spawned) == 1 else "dashboard_spawn"):
+                        if phase == ("collector_spawn" if len(spawned) == 1 else "web_spawn"):
                             stop()
                         return child
 
@@ -65,42 +65,43 @@ class LaunchTest(unittest.TestCase):
                         child.kill.assert_not_called()
                     self.assertEqual(handlers, original)
 
-    def test_dashboard_exit_stops_collector(self):
-        collector, dashboard = Mock(), Mock()
-        collector.poll.return_value, dashboard.poll.return_value = None, 1
+    def test_web_exit_stops_collector(self):
+        collector, web = Mock(), Mock()
+        collector.poll.return_value, web.poll.return_value = None, 1
         with (patch("sys.argv", ["launch"]),
               patch("blackbox.launch.os", SimpleNamespace(name="posix", environ={})),
               patch("blackbox.launch.signal.signal"),
-              patch("blackbox.launch.subprocess.Popen", side_effect=[collector, dashboard]),
+              patch("blackbox.launch.subprocess.Popen", side_effect=[collector, web]),
               redirect_stderr(StringIO()), self.assertRaises(SystemExit) as error):
             main()
         self.assertEqual(error.exception.code, 1)
         collector.terminate.assert_called_once()
         collector.wait.assert_called_once_with(timeout=30)
-        dashboard.terminate.assert_not_called()
+        web.terminate.assert_not_called()
 
     def test_starts_same_interpreter_and_data_dir_then_stops_on_child_exit(self):
         collector = Mock()
         collector.poll.return_value = 1
-        dashboard = Mock()
-        dashboard.poll.return_value = None
+        web = Mock()
+        web.poll.return_value = None
         argv = ["launch", "--data-dir", "data", "--mode", "hardware", "--hardware-config",
                 "config/hardware.example.json", "--host", "0.0.0.0", "--port", "8765", "--zip-level", "3", "--commit-window-ms", "500"]
         with (patch("sys.argv", argv), patch("blackbox.launch.os", SimpleNamespace(name="posix", environ={})),
-              patch("blackbox.launch.signal.signal"), patch("blackbox.launch.subprocess.Popen", side_effect=[collector, dashboard]) as popen,
+              patch("blackbox.launch.signal.signal"), patch("blackbox.launch.subprocess.Popen", side_effect=[collector, web]) as popen,
               redirect_stderr(StringIO()), self.assertRaises(SystemExit) as error):
             main()
         self.assertEqual(error.exception.code, 1)
-        collector_args, dashboard_args = [call.args[0] for call in popen.call_args_list]
-        self.assertEqual(collector_args[0], dashboard_args[0])
+        collector_args, web_args = [call.args[0] for call in popen.call_args_list]
+        self.assertEqual(collector_args[0], web_args[0])
         self.assertEqual(collector_args[collector_args.index("--zip-level") + 1], "3")
         self.assertEqual(collector_args[collector_args.index("--commit-window-ms") + 1], "500")
         self.assertIn("blackbox.collector", collector_args)
         self.assertIn(str(Path("config/hardware.example.json").resolve()), collector_args)
-        environment = popen.call_args_list[1].kwargs["env"]
-        self.assertEqual(environment["BLACKBOX_DATA_DIR"], str(Path("data").resolve()))
-        self.assertIn("0.0.0.0", dashboard_args)
-        dashboard.terminate.assert_called_once()
+        self.assertIn("blackbox.web", web_args)
+        self.assertEqual(web_args[web_args.index("--data-dir") + 1], str(Path("data").resolve()))
+        self.assertEqual(web_args[web_args.index("--host") + 1], "0.0.0.0")
+        self.assertEqual(web_args[web_args.index("--port") + 1], "8765")
+        web.terminate.assert_called_once()
         collector.terminate.assert_not_called()
 
     def test_kills_only_child_that_exceeds_shutdown_timeout(self):

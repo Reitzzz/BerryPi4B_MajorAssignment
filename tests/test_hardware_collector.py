@@ -348,20 +348,3 @@ class HardwareCollectorTest(unittest.TestCase):
                 self.assertIsNone(self.collector.active)
                 self.assertFalse(writer.complete)
                 self.assertFalse((trip_path(self.data_dir, trip_id).parent / "evidence.zip").exists())
-
-
-class HardwareDashboardTest(unittest.TestCase):
-    def test_hardware_form_has_no_simulator_actions(self):
-        from streamlit.testing.v1 import AppTest
-        app = AppTest.from_string("""
-from pathlib import Path
-from blackbox.dashboard import new_trip
-new_trip(Path('.'), 'test-session', 'hardware')
-""").run()
-        self.assertFalse(app.exception)
-        self.assertEqual(app.selectbox[1].options, ["传感器实测"])
-        self.assertNotIn("模拟合盖", [button.label for button in app.button])
-        with patch("blackbox.dashboard.request", return_value={"ok": False, "message": "箱盖尚未确认闭合"}) as request:
-            app.button[0].click().run()
-            self.assertEqual(request.call_args.kwargs["scenario"], "hardware")
-            self.assertEqual(app.session_state["command_message"], (False, "箱盖尚未确认闭合"))
