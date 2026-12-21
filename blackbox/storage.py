@@ -46,6 +46,18 @@ def settings_from_trip(trip):
     return Settings(**json.loads(trip["settings_json"]))
 
 
+def can_read_trip(actor, trip):
+    if actor == "shipper":
+        return True
+    if actor != "receiver_a" or trip.get("scenario") == "experiment" or not trip.get("settings_json"):
+        return False
+    try:
+        config = json.loads(trip["settings_json"])
+    except (ValueError, TypeError):
+        return False
+    return isinstance(config, dict) and config.get("receiver_id") == actor
+
+
 def utc_now():
     return datetime.now(timezone.utc).isoformat()
 
@@ -82,6 +94,25 @@ def history_event_counts(path, revision):
         return db.execute("SELECT kind, COUNT(*) AS count FROM events GROUP BY kind ORDER BY kind").fetchall()
 
 
+SHIPMENT_LIMITS = {"task": 64, "instrument": 96, "notes": 256}
+
+
+def parse_shipment_json(raw):
+    """解析并校验 trip.shipment_json：空值视为历史无资料，非空须为合法 JSON 对象。"""
+    if raw is None or raw == "":
+        return {}
+    if not isinstance(raw, str):
+        raise ValueError("发运信息格式无效")
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        raise ValueError("发运信息须为 JSON 对象")
+    for key, limit in SHIPMENT_LIMITS.items():
+        if key in parsed and parsed[key] is not None:
+            if not isinstance(parsed[key], str) or len(parsed[key]) > limit:
+                raise ValueError(f"发运信息字段 {key} 无效")
+    return parsed
+
+
 def load_trip_metadata(path):
     trip_id = path.parent.name
     with closing(open_readonly(path)) as db:
@@ -94,6 +125,7 @@ def load_trip_metadata(path):
         trip = dict(row)
         if trip.get("id") != trip_id or not isinstance(trip.get("name"), str):
             raise ValueError("行程编号或名称无效")
+        parse_shipment_json(trip.get("shipment_json"))
     failure = path.with_suffix(".error")
     if failure.is_file() and trip.get("status") == "RUNNING":
         trip.update(status="INTERRUPTED", error=failure.read_text(encoding="utf-8"))
@@ -153,6 +185,9 @@ def recover_interrupted(data_dir):
             with closing(sqlite3.connect(path, timeout=3)) as db, db:
                 db.execute("UPDATE trip SET status='INTERRUPTED', error=? WHERE status='RUNNING'",
                            (trip.get("error") or "采集进程在完成行程前停止",))
+                if "request_ms" in trip:
+                    db.execute("UPDATE trip SET sign_requested=0, request_ms=NULL, grant_until_ms=-1 "
+                               "WHERE status='INTERRUPTED'")
             failure.unlink(missing_ok=True)
         except (OSError, sqlite3.Error) as error:
             # 单个历史库修不好不应阻断本次启动；本趟行程的状态由写端单独报告。
@@ -195,15 +230,19 @@ class Record:
     sign_requested: bool
     grant_until: int
     diagnostics: dict = field(default_factory=dict)
+    request_ms: int | None = None
+    risk_ms: int | None = None
 
 
 class TripWriter:
-    def __init__(self, path, trip_id, settings, scenario, *, hardware_config=None, zip_level=6, commit_window_ms=100):
+    def __init__(self, path, trip_id, settings, scenario, *, hardware_config=None, shipment=None,
+                 zip_level=6, commit_window_ms=100):
         self.path = path
         self.trip_id = trip_id
         self.settings = settings
         self.scenario = scenario
         self.hardware_config = hardware_config
+        self.shipment = shipment
         self.zip_level = zip_level
         self.batch_seconds = commit_window_ms / 1000
         self.batch_limit = 25 if commit_window_ms == 500 else 32
@@ -247,16 +286,18 @@ class TripWriter:
                 "status TEXT NOT NULL", "started_utc TEXT NOT NULL", "ended_utc TEXT",
                 "last_commit_utc TEXT", "last_t_ms INTEGER", "sign_requested INTEGER NOT NULL DEFAULT 0",
                 "grant_until_ms INTEGER", "error TEXT", "scenario TEXT NOT NULL", "hardware_json TEXT",
+                "request_ms INTEGER", "risk_ms INTEGER", "shipment_json TEXT",
             ):
                 db.execute(f"ALTER TABLE trip ADD COLUMN {column}")
             db.execute("PRAGMA user_version=1")
             db.execute("CREATE TABLE diagnostics (t_ms INTEGER PRIMARY KEY REFERENCES samples(t_ms), detail_json TEXT NOT NULL)")
             db.execute(
-                """INSERT INTO trip (id, name, source, settings_json, status, started_utc, scenario, hardware_json)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                """INSERT INTO trip (id, name, source, settings_json, status, started_utc, scenario, hardware_json,
+                   shipment_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (self.trip_id, scenario_name(self.scenario), "hardware" if self.scenario == "hardware" else "simulator",
                  json.dumps(asdict(self.settings)), "RUNNING", utc_now(), self.scenario,
-                 json.dumps(self.hardware_config) if self.hardware_config is not None else None),
+                 json.dumps(self.hardware_config) if self.hardware_config is not None else None,
+                 json.dumps(self.shipment, ensure_ascii=False) if self.shipment else None),
             )
 
     def write_batch(self, db, batch):
@@ -272,9 +313,9 @@ class TripWriter:
             last = batch[-1][0]
             db.execute(
                 """UPDATE trip SET baseline_c=?, reference_json=?, last_commit_utc=?, last_t_ms=?,
-                   sign_requested=?, grant_until_ms=?""",
+                   sign_requested=?, grant_until_ms=?, request_ms=?, risk_ms=?""",
                 (last.baseline, json.dumps(last.reference), utc_now(), last.update.sample[0],
-                 last.sign_requested, last.grant_until),
+                 last.sign_requested, last.grant_until, last.request_ms, last.risk_ms),
             )
         for _, reply in batch:
             if reply is not None:
@@ -336,22 +377,35 @@ class TripWriter:
                     batch = []
                 with db:
                     status = "COMPLETED" if self.complete else "INTERRUPTED"
-                    db.execute("UPDATE trip SET status=?, ended_utc=?, error=?",
+                    db.execute("UPDATE trip SET status=?, ended_utc=?, error=?, "
+                               "sign_requested=0, request_ms=NULL, grant_until_ms=-1",
                                (status, utc_now() if self.complete else None, self.error))
         # 任意异常都必须终结 Future：采集端靠 finished/ready 释放活跃行程，线程静默退会永久锁死。
         except Exception as error:
+            LOG.warning(
+                "行程写入异常（stage=%s）：%s",
+                "write" if created else "create",
+                type(error).__name__,
+            )
             self.finish(False, str(error))
             while not self.queue.empty():
                 item = self.queue.get_nowait()
                 if item is not None:
                     batch.append(item)
+            prefix = "记录中断" if created else "行程创建失败"
             for _, reply in batch:
                 if reply is not None:
-                    reply[0].set_result({"ok": False, "message": f"记录中断：{error}"})
+                    reply[0].set_result({
+                        "ok": False,
+                        "unavailable": True,
+                        "outcome_unknown": False,
+                        "message": f"{prefix}：{error}",
+                    })
             if created:
                 try:
                     with closing(sqlite3.connect(self.path, timeout=3)) as db, db:
-                        db.execute("UPDATE trip SET status='INTERRUPTED', ended_utc=NULL, error=?", (str(error),))
+                        db.execute("UPDATE trip SET status='INTERRUPTED', ended_utc=NULL, error=?, "
+                                   "sign_requested=0, request_ms=NULL, grant_until_ms=-1", (str(error),))
                 except sqlite3.Error:
                     # 主库不可写时让历史页仍能显示中断。
                     try:

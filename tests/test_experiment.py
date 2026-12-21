@@ -47,7 +47,7 @@ class ExperimentTests(unittest.TestCase):
     def test_isolated_stimuli_reach_storage(self):
         self.start("experiment")
         self.advance(600)
-        self.assertFalse(self.submit("grant", "receiver_a").result()["ok"])
+        self.assertFalse(self.submit("grant", "receiver_a", request_ms=0, risk_ms=None).result()["ok"])
         self.assertFalse(self.submit("set_lid", open=True).result()["ok"])
         for stimulus in ["shock", "tilt", "warm", "open", "temperature_lost", "lid_lost"]:
             reply = self.submit("inject", stimulus=stimulus)

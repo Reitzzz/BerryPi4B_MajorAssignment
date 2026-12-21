@@ -2,3 +2,4 @@ matplotlib>=3.6,<4
 streamlit>=1.58,<2
 # dashboard 的下载路由直接导入 starlette.responses / starlette.routing。
 starlette>=0.37,<2
+uvicorn>=0.30,<1

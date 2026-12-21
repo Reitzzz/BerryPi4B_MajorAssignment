@@ -1,0 +1,403 @@
+"""本地 Web 服务。正式写入经采集进程的控制通道。"""
+import argparse
+from collections import OrderedDict
+from contextlib import closing
+from dataclasses import asdict
+from functools import lru_cache
+import json
+import logging
+from math import ceil
+from pathlib import Path
+import sqlite3
+from threading import Lock
+from time import monotonic
+
+from starlette.applications import Starlette
+from starlette.concurrency import run_in_threadpool
+from starlette.exceptions import HTTPException
+from starlette.responses import FileResponse, JSONResponse
+from starlette.routing import Route
+
+from .accounts import Accounts, SESSION_SECONDS
+from .control import (FIELDS, REQUEST_LIMIT, Rejected, decode_request, encode_request,
+                      request as send, sanitize_unavailable_result, socket_path)
+from .engine import Settings, evaluate
+from .evidence import write_replay
+from .inputs import DEMO_SCENARIO
+from .monitoring import from_database
+from .replay import inspect_event, rejudge, sampling, window
+from .storage import (TRIP_ID, can_read_trip, list_trips, load_trip_metadata, open_readonly,
+                      parse_shipment_json, read_trip, settings_from_trip, trip_path)
+
+
+COOKIE = "blackbox_web"
+LOG = logging.getLogger("blackbox.web")
+PRIVATE = {"Cache-Control": "private, no-store"}
+LOGIN_MAX_CONCURRENT = 2
+LOGIN_FAILURE_LIMIT = 10
+LOGIN_WINDOW_SECONDS = 60.0
+LOGIN_MAX_SOURCES = 1024
+
+
+class LoginGuard:
+    """保护 scrypt 登录入口：限制并发验证数与单来源失败速率，内存严格有界。"""
+
+    def __init__(
+        self,
+        *,
+        max_concurrent: int = LOGIN_MAX_CONCURRENT,
+        max_failures: int = LOGIN_FAILURE_LIMIT,
+        window_s: float = LOGIN_WINDOW_SECONDS,
+        max_sources: int = LOGIN_MAX_SOURCES,
+    ):
+        self.max_concurrent = max_concurrent
+        self.max_failures = max_failures
+        self.window_s = window_s
+        self.max_sources = max_sources
+        self._lock = Lock()
+        self._inflight = 0
+        self._failures: OrderedDict[str, list[float]] = OrderedDict()
+
+    def _prune_source_locked(self, source: str, now: float) -> list[float]:
+        cutoff = now - self.window_s
+        times = self._failures.get(source)
+        if not times:
+            self._failures.pop(source, None)
+            return []
+        kept = [t for t in times if t > cutoff]
+        if kept:
+            self._failures[source] = kept
+        else:
+            self._failures.pop(source, None)
+        return kept
+
+    def try_enter(self, source: str, *, now: float | None = None) -> int | None:
+        """允许进入返回 None；被限流或并发满时返回建议重试秒数（Retry-After >= 1）。"""
+        current = monotonic() if now is None else now
+        with self._lock:
+            kept = self._prune_source_locked(source, current)
+            if len(kept) >= self.max_failures:
+                retry_after = max(1, ceil(kept[0] + self.window_s - current))
+                return retry_after
+            if self._inflight >= self.max_concurrent:
+                return 1
+            self._inflight += 1
+            return None
+
+    def leave(self, source: str, *, success: bool, now: float | None = None):
+        current = monotonic() if now is None else now
+        with self._lock:
+            if self._inflight > 0:
+                self._inflight -= 1
+            if success:
+                self._failures.pop(source, None)
+                return
+            kept = self._prune_source_locked(source, current)
+            kept.append(current)
+            self._failures[source] = kept
+            self._failures.move_to_end(source)
+            if len(self._failures) > self.max_sources:
+                cutoff = current - self.window_s
+                for key in list(self._failures):
+                    if not any(t > cutoff for t in self._failures[key]):
+                        self._failures.pop(key, None)
+                while len(self._failures) > self.max_sources:
+                    self._failures.popitem(last=False)
+
+
+def response(data, status=200, *, extra_headers=None):
+    headers = dict(PRIVATE)
+    if extra_headers:
+        headers.update(extra_headers)
+    return JSONResponse(data, status_code=status, headers=headers)
+
+
+def actor_of(request):
+    return request.app.state.accounts.identify(request.cookies.get(COOKIE))
+
+
+def require_actor(request):
+    actor = actor_of(request)
+    if not actor:
+        raise HTTPException(401, "请先登录")
+    if actor == "visitor":
+        raise HTTPException(403, "访客仅可查看预置演示")
+    return actor
+
+
+async def payload(request):
+    if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+        raise HTTPException(415, "需要 JSON")
+    origin = request.headers.get("origin")
+    if origin and origin != str(request.base_url).rstrip("/"):
+        raise HTTPException(403, "仅接受同源请求")
+    raw = bytearray()
+    async for chunk in request.stream():
+        raw.extend(chunk)
+        if len(raw) > REQUEST_LIMIT:
+            raise HTTPException(413, "请求过大")
+    try:
+        data = json.loads(raw)
+    except (ValueError, UnicodeError, RecursionError):
+        raise HTTPException(400, "无效 JSON") from None
+    if not isinstance(data, dict):
+        raise HTTPException(400, "需要 JSON 对象")
+    return data
+
+
+async def session(request):
+    secure_cookie = request.url.scheme == "https"
+    if request.method == "DELETE":
+        await payload(request)
+        result = response({"actor": None})
+        result.delete_cookie(COOKIE, path="/", httponly=True, secure=secure_cookie, samesite="strict")
+        return result
+    if request.method == "POST":
+        data = await payload(request)
+        actor, password = data.get("actor"), data.get("password")
+        if not isinstance(actor, str) or not isinstance(password, str):
+            raise HTTPException(400, "账号和密码须为文本")
+        source = request.client.host if request.client and request.client.host else "unknown"
+        guard = request.app.state.login_guard
+        retry_after = guard.try_enter(source)
+        if retry_after is not None:
+            return response(
+                {"ok": False, "message": "登录请求过于频繁，请稍后重试"},
+                429,
+                extra_headers={"Retry-After": str(retry_after)},
+            )
+        token = None
+        try:
+            token = await run_in_threadpool(request.app.state.accounts.login, actor, password)
+        finally:
+            guard.leave(source, success=bool(token))
+        if not token:
+            raise HTTPException(401, "账号或密码错误")
+        result = response({"actor": actor})
+        result.set_cookie(COOKIE, token, max_age=SESSION_SECONDS, path="/", httponly=True,
+                          secure=secure_cookie, samesite="strict")
+        return result
+    return response({"actor": actor_of(request)})
+
+
+async def command(request):
+    require_actor(request)
+    action = request.path_params["action"]
+    if action not in FIELDS:
+        raise HTTPException(404, "未知操作")
+    data = await payload(request)
+    if "token" in data or "action" in data:
+        raise HTTPException(400, "无效命令字段")
+    state = request.app.state
+    token = request.cookies[COOKIE]
+    message = dict(data, token=token, action=action)
+    if len(encode_request(token, action, **data)) > REQUEST_LIMIT:
+        raise HTTPException(413, "命令过长")
+    try:
+        parsed = decode_request(message, state.accounts)
+        if state.collector is None:
+            result = await run_in_threadpool(send, socket_path(state.data_dir), token, action, **data)
+        else:
+            result = await run_in_threadpool(state.collector.submit, parsed)
+    except Rejected as error:
+        raise HTTPException(400, str(error)) from error
+    except (OSError, ValueError):
+        return response({"ok": False, "unavailable": True, "outcome_unknown": True, "message": "采集器未确认，请核对记录"}, 503)
+    if result.get("unavailable") or result.get("outcome_unknown"):
+        safe = sanitize_unavailable_result(result)
+        if safe.get("message") != result.get("message"):
+            LOG.warning(
+                "Web 本地控制回执已脱敏（stage=local_command, action=%s, unknown=%s）",
+                action, bool(result.get("outcome_unknown")),
+            )
+        return response(safe, 503)
+    return response(result, 200 if result["ok"] else 409)
+
+
+def collection(request):
+    actor = require_actor(request)
+    root = request.app.state.data_dir
+    if request.query_params.get("lab") == "1":
+        if actor != "shipper":
+            raise HTTPException(403, "实验仅限发运人")
+        root = root / "experiments"
+    return actor, root
+
+
+def number(request, key, default):
+    raw = request.query_params.get(key, str(default))
+    if not raw.isascii() or not raw.isdecimal() or len(raw) > 15:
+        raise HTTPException(400, "查询参数无效")
+    return int(raw)
+
+
+def brief(trip):
+    result = {key: trip.get(key) for key in ("id", "name", "source", "scenario", "started_utc",
+              "replayed_utc", "last_commit_utc", "last_t_ms", "status", "sign_requested",
+              "request_ms", "risk_ms", "grant_until_ms", "baseline_c")}
+    if trip.get("status") == "UNREADABLE":
+        result["shipment"] = {}
+        if trip.get("error"):
+            result["error"] = trip["error"]
+    else:
+        result["shipment"] = parse_shipment_json(trip.get("shipment_json"))
+    if trip.get("status") != "RUNNING":
+        result.update(sign_requested=0, request_ms=None, grant_until_ms=-1)
+    return result
+
+
+def history(request):
+    actor, root = collection(request)
+    start = number(request, "offset", 0)
+    state = request.app.state
+    with state.history_lock:
+        trips = [row for row in list_trips(root, state.history_cache.setdefault(root, {}))
+                 if can_read_trip(actor, row)]
+    return response({"total": len(trips), "trips": [brief(trip) for trip in trips[start:start + 50]]})
+
+
+def locate(request):
+    actor, root = collection(request)
+    trip_id = request.path_params["trip_id"]
+    if not TRIP_ID.fullmatch(trip_id):
+        raise HTTPException(404, "未找到行程")
+    path = trip_path(root, trip_id)
+    if not path.is_file():
+        raise HTTPException(404, "未找到行程")
+    trip = load_trip_metadata(path)
+    if not can_read_trip(actor, trip):
+        raise HTTPException(404, "未找到行程")
+    return path, trip
+
+
+def query(request, db, action, params=None):
+    if action == "event":
+        event_id = number(request, "id", 0)
+        try:
+            return inspect_event(db, event_id)
+        except LookupError as error:
+            raise HTTPException(400, str(error)) from error
+        except ValueError as error:
+            if str(error).startswith("事件"):
+                raise HTTPException(400, str(error)) from error
+            raise
+    if action == "summary":
+        monitor = from_database(db, settings_from_trip(read_trip(db)))
+        return monitor.summary() | {"gaps": monitor.gaps}
+    if action == "compare":
+        try:
+            from .control import checked_thresholds
+            checked_thresholds(params)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from error
+        try:
+            return rejudge(db, params)
+        except ValueError as error:
+            if str(error) == "行程没有可重判的采样":
+                raise HTTPException(400, str(error)) from error
+            raise
+    if action == "events":
+        offset = number(request, "offset", 0)
+        return {"events": [dict(r) for r in db.execute("SELECT * FROM events ORDER BY id DESC LIMIT 100 OFFSET ?",
+                                                      (offset,))]}
+    start = number(request, "start", 0)
+    end = number(request, "end", start + 30000)
+    if action == "sampling":
+        try:
+            return sampling(db, start, end, number(request, "offset", 500))
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from error
+    if action == "window":
+        try:
+            return window(db, start, end)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from error
+    raise HTTPException(404, "未知查询")
+
+
+def read_record(request, action, params=None):
+    path, trip = locate(request)
+    if action == "evidence":
+        archive = path.parent / "evidence.zip"
+        if trip.get("status") not in ("COMPLETED", None) or not archive.is_file():
+            raise HTTPException(404, "归档尚未就绪")
+        return FileResponse(archive, filename=trip["id"] + ".zip", media_type="application/zip", headers=PRIVATE)
+    with closing(open_readonly(path)) as db:
+        db.execute("BEGIN")
+        if action == "detail":
+            snapshot = dict(read_trip(db))
+            if trip.get("status") == "INTERRUPTED":
+                snapshot["status"] = "INTERRUPTED"
+            last = db.execute("SELECT * FROM samples ORDER BY t_ms DESC LIMIT 1").fetchone()
+            risks = db.execute("SELECT kind, COUNT(*) AS count, MAX(peak_g) AS peak_g FROM events "
+                               "WHERE level IN ('WARN','HIGH') GROUP BY kind")
+            result = brief(snapshot) | {"settings": asdict(settings_from_trip(snapshot)),
+                                        "latest": dict(last) if last else None,
+                                        "risks": [dict(r) for r in risks]}
+        else:
+            result = query(request, db, action, params)
+    return response(result)
+
+
+def read(request):
+    action = request.path_params["view"]
+    if action == "compare":
+        raise HTTPException(405, "使用 POST")
+    return read_record(request, action)
+
+
+async def compare(request):
+    if require_actor(request) != "shipper":
+        raise HTTPException(403, "仅发运人可执行重判")
+    return await run_in_threadpool(read_record, request, "compare", await payload(request))
+
+
+@lru_cache(maxsize=1)
+def demo_data():
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.row_factory = sqlite3.Row
+        monitor, samples = evaluate(DEMO_SCENARIO.frames(), Settings())
+        write_replay(db, "demo", "synthetic", monitor, samples)
+        return {"meta": {"id": "DEMO-24", "source": "synthetic", "scenario": "demo"},
+                "cfg": asdict(monitor.cfg), **window(db, 0, 24000),
+                "sampling": sampling(db, 0, 24000), "comparison": rejudge(db, {"shock_g": 2.3})}
+
+
+def create_app(data_dir, *, collector=None):
+    async def error(request, exc):
+        return response({"ok": False, "message": exc.detail}, exc.status_code)
+
+    async def storage_error(request, exc):
+        return response({"ok": False, "message": "行程记录暂时不可读"}, 503)
+
+    routes = [
+        Route("/api/demo", lambda request: response(demo_data())),
+        Route("/api/session", session, methods=["GET", "POST", "DELETE"]),
+        Route("/api/control/{action}", command, methods=["POST"]),
+        Route("/api/trips", history),
+        Route("/api/trips/{trip_id}/compare", compare, methods=["POST"]),
+        Route("/api/trips/{trip_id}/{view}", read),
+    ]
+    app = Starlette(routes=routes, exception_handlers={
+        HTTPException: error, sqlite3.Error: storage_error, OSError: storage_error, ValueError: storage_error})
+    app.state.accounts = Accounts.load(data_dir)
+    app.state.data_dir = data_dir
+    app.state.collector = collector
+    app.state.history_lock = Lock()
+    app.state.history_cache = {}
+    app.state.login_guard = LoginGuard()
+    return app
+
+
+def main():
+    import uvicorn
+    parser = argparse.ArgumentParser(description="运输黑匣子局域网服务")
+    parser.add_argument("--data-dir", type=Path, default=Path("data"))
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8502)
+    args = parser.parse_args()
+    uvicorn.run(create_app(args.data_dir.resolve()), host=args.host, port=args.port, proxy_headers=False)
+
+
+if __name__ == "__main__":
+    main()

@@ -64,3 +64,32 @@ class TimelineTest(unittest.TestCase):
             analog, switches = timeline_series(db, pixels=1)
         self.assertEqual(analog[0], [(0, 1), (1, -4), (2, 6), (3, 2), (4, None), (5, 1), (7, 1)])
         self.assertEqual(switches[0], [(0, 0), (2, 1), (3, 0), (7, 0)])
+
+    def test_report_summaries_include_reject_and_expired_counts(self):
+        from blackbox.engine import Decision
+        from blackbox.evidence import render_report
+        cfg = Settings(request_ttl_ms=200)
+        monitor = TripMonitor(cfg)
+        samples = []
+        t = 0
+
+        def step(n, **kw):
+            nonlocal t
+            for _ in range(n):
+                t += 20
+                samples.append(monitor.feed(Frame(t, (0, 0, 1), lid_open=False, **kw)))
+
+        step(8, button_pressed=False)
+        step(7, button_pressed=True)
+        req1 = monitor.request_ms
+        step(7, button_pressed=False)
+        step(1, button_pressed=False, grant_actor="receiver_a", decision=Decision("reject", req1))
+        step(7, button_pressed=True)
+        req2 = monitor.request_ms
+        step(1, button_pressed=False, grant_actor="shipper", decision=Decision("grant", req2, None))
+        step(12, button_pressed=False)
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.row_factory = sqlite3.Row
+            write_replay(db, "summary", "test", monitor, samples)
+            md = render_report(db, "TR-summary", "summary", "test", cfg)
+        self.assertIn("2 / 0 / 1 / 1 / 1", md)

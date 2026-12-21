@@ -12,7 +12,7 @@ from zipfile import ZipFile
 
 from blackbox.collector import Collector
 from blackbox.control import Command, Rejected, decode_request
-from blackbox.engine import Settings, evaluate
+from blackbox.engine import Decision, Settings, evaluate
 from blackbox.hardware import HardwareInput, TemperatureWorker
 from blackbox.inputs import read_frames
 from blackbox.storage import archive_trip, open_readonly, read_trip, trip_path
@@ -97,7 +97,8 @@ class HardwareCollectorTest(unittest.TestCase):
         self.button = True
         for _ in range(8):
             self.tick()
-        self.assertTrue(self.command("grant", "receiver_a").result(timeout=3)["ok"])
+        decision = Decision("grant", self.collector.active.monitor.request_ms)
+        self.assertTrue(self.command("grant", "receiver_a", decision=decision).result(timeout=3)["ok"])
         self.assertGreater(self.command("status").result()["monitoring"]["grant_remaining_ms"], 0)
         started, release = Event(), Event()
 
@@ -208,9 +209,10 @@ class HardwareCollectorTest(unittest.TestCase):
         self.button = True
         for _ in range(8):
             self.tick()
-        denied = self.command("grant", "visitor")
+        decision = Decision("grant", self.collector.active.monitor.request_ms)
+        denied = self.command("grant", "visitor", decision=decision)
         self.assertFalse(denied.result(timeout=3)["ok"])
-        granted = self.command("grant", "receiver_a")
+        granted = self.command("grant", "receiver_a", decision=decision)
         self.assertTrue(granted.result(timeout=3)["ok"])
         self.lid = True
         for _ in range(8):
@@ -237,13 +239,20 @@ class HardwareCollectorTest(unittest.TestCase):
             self.assertIn("receiver_a", report)
             replay = self.data_dir / "replay.csv"
             replay.write_bytes(archive.read("samples.csv"))
-        monitor, _ = evaluate(list(read_frames(replay)), Settings())
+        monitor, _ = evaluate(list(read_frames(replay)), Settings(request_ttl_ms=300_000))
         self.assertEqual([event["kind"] for event in monitor.events], events)
+
+    def pending_grant(self, trip_id):
+        self.button = True
+        for _ in range(8):
+            self.tick()
+        return Command("grant", "receiver_a", trip_id,
+                       decision=Decision("grant", self.collector.active.monitor.request_ms))
 
     def test_same_millisecond_keeps_command_and_temperature_for_next_frame(self):
         trip_id = self.start()
         grant = Future()
-        self.collector.commands.put_nowait((Command("grant", "receiver_a", trip_id), grant))
+        self.collector.commands.put_nowait((self.pending_grant(trip_id), grant))
         self.worker.publish(23, self.now)
         self.collector.tick(self.now)
         self.assertFalse(grant.done())
@@ -269,7 +278,7 @@ class HardwareCollectorTest(unittest.TestCase):
     def test_grant_receipt_is_completed_when_temperature_fails_before_enqueue(self):
         trip_id = self.start()
         reply = Future()
-        self.collector.commands.put_nowait((Command("grant", "receiver_a", trip_id), reply))
+        self.collector.commands.put_nowait((self.pending_grant(trip_id), reply))
         self.worker.failure = ValueError("temperature worker crashed")
         with (patch("blackbox.collector.monotonic", return_value=self.now + 0.02),
               patch.object(self.collector.stop, "wait", side_effect=lambda _: self.collector.stop.set()),
@@ -285,7 +294,7 @@ class HardwareCollectorTest(unittest.TestCase):
     def test_grant_receipt_stays_with_writer_after_enqueue_and_output_failure(self):
         trip_id = self.start()
         reply = Future()
-        self.collector.commands.put_nowait((Command("grant", "receiver_a", trip_id), reply))
+        self.collector.commands.put_nowait((self.pending_grant(trip_id), reply))
         self.output.set.side_effect = OSError("output failed after enqueue")
         with (patch("blackbox.collector.monotonic", return_value=self.now + 0.02),
               self.assertLogs("blackbox.collector", level="ERROR"), self.assertRaises(OSError)):

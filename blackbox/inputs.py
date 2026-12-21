@@ -3,7 +3,7 @@ from dataclasses import dataclass, replace
 import math
 from pathlib import Path
 
-from .engine import Frame, REQUIRED_RAW_FIELDS
+from .engine import Decision, Frame, REQUIRED_RAW_FIELDS
 
 
 UPRIGHT = (0.0, 0.0, 1.0)
@@ -85,8 +85,11 @@ def read_frames(path):
                     raise ValueError("grant_actor 列缺失")
                 if raw_actor != "" and (not raw_actor.strip() or raw_actor != raw_actor.strip()):
                     raise ValueError(f"授权账号格式无效：{raw_actor!r}")
+                decision = Decision.decode(row.get("decision_json"))
+                if decision is not None and not raw_actor:
+                    raise ValueError("审批记录缺少操作账号")
                 yield Frame(int(row["t_ms"]), None if xyz[0] is None else xyz,
                             number(row["temp_c"]), switches[row["lid_open"]],
-                            switches[row["button_pressed"]], raw_actor or None)
+                            switches[row["button_pressed"]], raw_actor or None, decision)
             except (KeyError, TypeError, ValueError) as error:
                 raise ValueError(f"CSV 第 {reader.line_num} 行格式有误：{error}") from error
