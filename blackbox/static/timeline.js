@@ -13,14 +13,32 @@ $('values').innerHTML = names.map((n,i)=>`<button class="item" data-channel="${i
 q('.legend').insertAdjacentHTML('beforeend',['合加速度','倾角','温度','箱盖'].map((n,i)=>
   `<button data-channel="${i}" style="--c:${colors[i]}">${icon(symbols[i])}${n}<small>${units[i]}</small></button>`).join(''));
 const gauges=all('.gauge canvas'), nums=all('.value'), caps=all('.gauge span');
-let model=()=>{};
+const reducedQuery=matchMedia('(prefers-reduced-motion: reduce)');
+let frames=[], events=[], cfg, idx=0, playing=false, loop=false, raf, base, temps=[], tilts=[], validTilts=[], series=[];
+let first, last, markers=[];
+let model=()=>{}, degraded=false;
+function enterFallback() {
+  degraded=true;
+  model=()=>{};
+  if (document.body.classList.contains('expanded')) {
+    document.body.classList.remove('expanded');
+    if ($('expand')) {
+      $('expand').innerHTML=icon('Maximize');
+      $('expand').ariaLabel='展开视图';
+    }
+  }
+  $('fallback').hidden=false;
+  for (const el of all('.mode,.viewtools,#axes,#scene,#sensors,#leaders')) el.hidden=true;
+  if(frames.length) refresh(idx,true);
+}
 try {
-  model=createModel();
+  model=createModel({ onLost: enterFallback });
 } catch(error) {
   console.warn(error);
-  $('fallback').hidden=false;
-  for (const el of all('.mode,.viewtools,#axes,#scene,#sensors')) el.hidden=true;
+  enterFallback();
 }
+export const modelState = () => degraded ? { degraded: true } : { degraded: false, ...(model.state?.() ?? {}) };
+reducedQuery.addEventListener?.('change', () => { if (frames.length) refresh(idx, true); });
 
 export function plot(canvas, points, color, gap=100, range=null) {
   const [ctx,w,h]=ctxFor(canvas);
@@ -49,8 +67,6 @@ function trace(c,points,color,gap,y,w,h,range) {
   }
 }
 
-let frames=[], events=[], cfg, idx=0, playing=false, loop=false, raf, base, temps=[], tilts=[], series=[];
-let first, last, markers=[];
 export const current=()=>({frame:frames[idx],temp:temps[idx],frames,events,cfg,first,last});
 export function replaceWindow(data,settings,t,duration) {
   pause();
@@ -63,10 +79,13 @@ export function replaceWindow(data,settings,t,duration) {
   chart.ariaValueMax=String(last/1000);
   markers=[...new Map(events.map(e=>[e.t_ms,e])).values()];
   let temp=data.previous_temperature;
-  temps=[]; tilts=data.tilt_progress_ms;
+  let lastTilt=0;
+  temps=[]; tilts=data.tilt_progress_ms; validTilts=[];
   for (const f of frames) {
     if(f.temp_c!=null) temp=f;
+    if(f.tilt_deg!=null) lastTilt=f.tilt_deg;
     temps.push(temp);
+    validTilts.push(lastTilt);
   }
   series=values.map(get=>frames.map(f=>[f.t_ms,get(f)]));
   draw();
@@ -143,10 +162,15 @@ function refresh(i,force=false,instant=true) {
     $('progress').style.setProperty('--p',elapsed/cfg.tilt_hold_ms*100+'%');
   }
   const [color,label]=lamp[f.led]??lamp.OFF;
+  const flashDim=f.led==='RED_FLASH' && !reducedQuery.matches && (Math.floor(t/250)%2===1);
   $('risk').textContent=({RED_FLASH:'高风险',YELLOW:'警告'})[f.led]??'';
   $('risk').style.color=color;
-  $('led').innerHTML=`<i class="dot" style="background:${color};box-shadow:none"></i>${label}`;
+  $('led').innerHTML=`<i class="dot${flashDim?' dim':''}" style="background:${color};box-shadow:none"></i>${label}`;
+  $('buzz').classList.toggle('active',Boolean(f.buzzer));
   $('buzz').innerHTML=icon(f.buzzer?'Volume2':'VolumeX')+(f.buzzer?'蜂鸣请求':'静音');
+  if(degraded && $('fallbackState')){
+    $('fallbackState').textContent=`倾角 ${fixed(f.tilt_deg,1)}° · 箱盖 ${lidText(f)} · ${label} · 读数与审批可用`;
+  }
   $('alert').hidden=pending||!event;
   if(event && (force||$('alert').dataset.event!==String(event.id))){
     $('alert').style.setProperty('--c',eColor(event)); $('alert').dataset.event=event.id;
@@ -154,7 +178,7 @@ function refresh(i,force=false,instant=true) {
       '<span class="mono">'+sec(event.t_ms)+'</span>'+icon('ChevronRight');
   }
   for(const flag of all('.flag'))flag.classList.toggle('active',flag.dataset.event===String(event?.id));
-  model(f,instant);
+  model(f,instant,{cfg,lastTilt:validTilts[i]});
 }
 function indexAt(t) {
   let lo=0,hi=frames.length;

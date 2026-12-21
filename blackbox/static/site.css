@@ -4,7 +4,15 @@ nav{gap:10px}
 #account,#fresh,.accent{color:var(--orange)}
 #fresh,#fallback,#notice{position:absolute;z-index:5;left:50%;transform:translateX(-50%);background:#15171b;border:1px solid #43464e;border-radius:5px;padding:8px 12px}
 #fresh{top:12px}
-#fallback{top:43%;text-align:center}
+#fallback{top:43%;text-align:center;max-width:min(90%,360px);line-height:1.6}
+#fallback strong{display:block;font-size:13px;color:var(--ink)}
+#fallback small{display:block;margin-top:4px;font-size:11px;color:var(--muted)}
+.viewtools button.on{color:var(--orange);background:#ffffff14}
+.low-perf .floor,.low-perf #viewport:before{display:none}
+#led .dot.dim{opacity:.22}
+#buzz.active{color:var(--orange)}
+.mark{z-index:3;white-space:nowrap}
+@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition-duration:.01ms!important;animation-duration:.01ms!important}}
 #notice{position:fixed;bottom:50px;max-width:90%;color:#ffbd87;pointer-events:none}
 #detail{overflow-wrap:anywhere}
 #detail label{display:block;margin-top:15px;color:#c1c7cc;font-size:13px}

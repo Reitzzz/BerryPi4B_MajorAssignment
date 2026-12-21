@@ -23,6 +23,144 @@ PIXELS = """canvas => {
 }"""
 
 
+def check_motion(page, screens):
+    scene = page.locator("#scene")
+    page.click("#reset")
+    def state():
+        return page.evaluate("async () => (await import('/static/timeline.js')).modelState()")
+
+    # 同一任务内定位并取像，确保不依赖下一次动画回调。
+    def jump(t):
+        result = page.evaluate("""async ([t, pixels])=>{
+          const {seek}=await import('/static/timeline.js');
+          seek(t);
+          const canvas=document.querySelector('#scene');
+          return (new Function('return ('+pixels+')'))()(canvas);
+        }""", [t, PIXELS])
+        assert page.locator("#frame").inner_text() == f"T + {t} ms"
+        return result
+
+    flat = jump(7200)
+    tilted = jump(10000)
+    assert tilted[4]-tilted[3] > flat[4]-flat[3] or tilted[2]-tilted[1] < flat[2]-flat[1]-5
+    assert scene.evaluate(PIXELS) == tilted
+    opened = jump(14100)
+    assert opened[1:5] != flat[1:5]
+    for frame in (tilted, opened):
+        count, left, right, top, bottom, _ = frame
+        assert count > 450 and left > 0 and right < 119 and top > 0 and bottom < 79, frame
+    if screens:
+        page.locator("#viewport").screenshot(path=screens / f"open-{page.viewport_size['width']}.png")
+    # 冲击帧、蜂鸣与声光同步，且动画不改写传感器测量值
+    shock = jump(6000)
+    assert shock[0] > 450 and state()["shockRingVisible"] is True
+    assert "2.20" in page.locator("#values").inner_text()
+    assert jump(10000) == tilted
+    st_10000 = state()
+    assert "60.0" in page.locator("#values").inner_text()
+    assert st_10000["buzzOn"] is True and page.locator("#buzz.active").count() == 1
+    assert st_10000["ledHex"] == 0xFF4938 and st_10000["ledHaloVisible"] is True
+    assert page.locator("#led .dot.dim").count() == 0
+    # 250 ms 红闪半周期同步（10000 ms 亮，10260 ms 暗）与静音段
+    jump(10260)
+    assert state()["ledHex"] == 0x4A1916 and page.locator("#led .dot.dim").count() == 1
+    # 暂停态切换减少动效，无需重定位即刻刷新模型与页脚灯态
+    page.emulate_media(reduced_motion="reduce")
+    expect(page.locator("#led .dot.dim")).to_have_count(0)
+    assert state()["reducedMotion"] is True and state()["ledHex"] == 0xFF4938
+    page.emulate_media(reduced_motion="no-preference")
+    expect(page.locator("#led .dot.dim")).to_have_count(1)
+    assert state()["reducedMotion"] is False and state()["ledHex"] == 0x4A1916
+    jump(13500)
+    assert state()["buzzOn"] is False and page.locator("#buzz.active").count() == 0
+    # 低性能模式切换与关闭恢复（检查 pixelRatio 与光晕即时恢复）
+    jump(10000)
+    page.click("#perf")
+    expect(page.locator("#perf")).to_have_attribute("aria-pressed", "true")
+    st_low = state()
+    assert page.evaluate("document.body.classList.contains('low-perf')")
+    assert st_low["lowPerf"] is True and st_low["pixelRatio"] == 1 and st_low["ledHaloVisible"] is False
+    low_tilted = jump(10000)
+    assert low_tilted[0] > 450 and "60.0" in page.locator("#values").inner_text()
+    page.click("#perf")
+    expect(page.locator("#perf")).to_have_attribute("aria-pressed", "false")
+    assert state()["lowPerf"] is False and state()["ledHaloVisible"] is True
+    # 甩动产生角速度后立刻 seek 再连续播放（instant=false），验证角速度已清零且测量值不变
+    box = scene.bounding_box()
+    cx, cy = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+    page.mouse.move(cx, cy)
+    page.mouse.down()
+    page.mouse.move(cx + 60, cy - 20, steps=3)
+    page.mouse.up()
+    jump(7900)
+    before_tilt = page.evaluate("async () => (await import('/static/timeline.js')).current().frames.find(f => f.t_ms === 10000).tilt_deg")
+    locked = state()
+    assert locked["yawVel"] == 0 and locked["pitchVel"] == 0
+    page.click("#play")
+    page.wait_for_timeout(320)
+    page.click("#play")
+    after_play = state()
+    assert abs(after_play["yaw"] - locked["yaw"]) < 1e-6 and abs(after_play["pitch"] - locked["pitch"]) < 1e-6
+    assert after_play["rot"] > 0.05
+    after_tilt = page.evaluate("async () => (await import('/static/timeline.js')).current().frames.find(f => f.t_ms === 10000).tilt_deg")
+    assert after_tilt == before_tilt and abs(after_tilt - 60.0) < 0.1
+    # 透视模式下声光引脚颜色同样实时同步
+    page.click("#xray")
+    jump(7200)
+    assert state()["xray"] is True and state()["ledHex"] == 0xFFBD3C
+    jump(10000)
+    assert state()["ledHex"] == 0xFF4938
+    page.click("#solid")
+    page.click("#reset")
+    jump(7200)
+
+
+def check_no_webgl(browser, url, errors):
+    # 1. 初始化无 WebGL
+    page = browser.new_page(viewport={"width": 1280, "height": 800})
+    page.set_default_timeout(6000)
+    page.on("pageerror", lambda error: errors.append(f"no-webgl: {error}"))
+    page.add_init_script("""
+      const orig = HTMLCanvasElement.prototype.getContext;
+      HTMLCanvasElement.prototype.getContext = function(kind, ...rest) {
+        if (kind === 'webgl' || kind === 'webgl2' || kind === 'experimental-webgl') return null;
+        return orig.call(this, kind, ...rest);
+      };
+    """)
+    page.goto(url)
+    expect(page.locator("#clock")).to_have_text("00:07.20")
+    expect(page.locator("#fallback")).to_be_visible()
+    expect(page.locator("#fallback")).to_contain_text("三维不可用")
+    expect(page.locator("#scene")).to_be_hidden()
+    expect(page.locator(".mode")).to_be_hidden()
+    expect(page.locator("#leaders")).to_be_hidden()
+    page.evaluate("async () => { const { seek } = await import('/static/timeline.js'); seek(10000); }")
+    expect(page.locator("#clock")).to_have_text("00:10.00")
+    expect(page.locator("#values")).to_contain_text("60.0")
+    expect(page.locator("#fallbackState")).to_contain_text("60.0°")
+    page.close()
+
+    # 2. 运行中展开态触发 webglcontextlost 降级：必须同步退出 expanded，恢复顶部栏与时间轴
+    lost_page = browser.new_page(viewport={"width": 1280, "height": 800})
+    lost_page.set_default_timeout(6000)
+    lost_page.on("pageerror", lambda error: errors.append(f"context-lost: {error}"))
+    lost_page.goto(url)
+    expect(lost_page.locator("#clock")).to_have_text("00:07.20")
+    lost_page.click("#expand")
+    assert lost_page.evaluate("document.body.classList.contains('expanded')") is True
+    lost_page.evaluate("document.querySelector('#scene').dispatchEvent(new Event('webglcontextlost', { cancelable: true }))")
+    assert lost_page.evaluate("document.body.classList.contains('expanded')") is False
+    expect(lost_page.locator("#expand")).to_have_attribute("aria-label", "展开视图")
+    expect(lost_page.locator("#fallback")).to_be_visible()
+    expect(lost_page.locator("header")).to_be_visible()
+    expect(lost_page.locator("#timeline")).to_be_visible()
+    expect(lost_page.locator("#fallbackState")).to_contain_text("0.0°")
+    assert lost_page.evaluate("async () => (await import('/static/timeline.js')).modelState().degraded") is True
+    lost_page.evaluate("async () => { const { seek } = await import('/static/timeline.js'); seek(10000); }")
+    expect(lost_page.locator("#fallbackState")).to_contain_text("60.0°")
+    lost_page.close()
+
+
 def run(server, browser, screens):
     errors = []
     url = f"http://127.0.0.1:{server.port}/"
@@ -43,6 +181,7 @@ def run(server, browser, screens):
         assert count > 450 and left > 0 and right < 119 and top > 0 and bottom < 79
         canvas.press("ArrowRight")
         assert canvas.evaluate(PIXELS)[-1] != total
+        check_motion(page, screens)
         return page
 
     def login(page, role):
@@ -54,9 +193,39 @@ def run(server, browser, screens):
     try:
         pc = page_for(1440, 900)
         phone = page_for(390, 844)
+        # 窄屏触控指针拖动与双指捏合后立即切换透视，验证标注可读且落在视口内
+        box = phone.locator("#scene").bounding_box()
+        cx, cy = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+        phone.evaluate("""([cx, cy]) => {
+          const el = document.querySelector('#scene');
+          const fire = (type, id, x, y) => el.dispatchEvent(new PointerEvent(type, {
+            bubbles: true, cancelable: true, pointerId: id, pointerType: 'touch', clientX: x, clientY: y
+          }));
+          fire('pointerdown', 11, cx, cy);
+          fire('pointermove', 11, cx + 40, cy - 16);
+          fire('pointerup', 11, cx + 40, cy - 16);
+          fire('pointerdown', 12, cx - 30, cy);
+          fire('pointerdown', 13, cx + 30, cy);
+          fire('pointermove', 12, cx - 50, cy);
+          fire('pointermove', 13, cx + 50, cy);
+          fire('pointerup', 12, cx - 50, cy);
+          fire('pointerup', 13, cx + 50, cy);
+        }""", [cx, cy])
+        assert phone.evaluate("async () => (await import('/static/timeline.js')).modelState().zoom") > 1.1
         phone.tap("#xray")
+        expect(phone.locator("#xray")).to_have_attribute("aria-pressed", "true")
         expect(phone.locator(".mark")).to_have_count(3)
+        vp = phone.locator("#viewport").bounding_box()
+        for mark in phone.locator(".mark").all():
+            mb = mark.bounding_box()
+            assert mb and mb["x"] >= vp["x"] and mb["y"] >= vp["y"]
+            assert mb["x"] + mb["width"] <= vp["x"] + vp["width"] + 1
+            assert mb["y"] + mb["height"] <= vp["y"] + vp["height"] + 1
+        if screens:
+            phone.locator("#viewport").screenshot(path=screens / "xray-390.png")
         phone.tap("#solid")
+        expect(phone.locator("#solid")).to_have_attribute("aria-pressed", "true")
+        check_no_webgl(browser, url, errors)
         # 验证非整除时间跨度（如 7300 ms）在宽屏下仍划分多格刻度，不因整除限制退化到 2 格
         ticks = pc.evaluate("""async () => {
           const tl = await import('/static/timeline.js');
