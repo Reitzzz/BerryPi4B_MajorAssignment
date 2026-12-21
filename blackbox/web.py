@@ -1,13 +1,16 @@
 """本地 Web 服务。正式写入经采集进程的控制通道。"""
 import argparse
+from collections import OrderedDict
 from contextlib import closing
 from dataclasses import asdict
 from functools import lru_cache
 import json
 import logging
+from math import ceil
 from pathlib import Path
 import sqlite3
 from threading import Lock
+from time import monotonic
 
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
@@ -30,10 +33,83 @@ from .storage import (TRIP_ID, can_read_trip, list_trips, load_trip_metadata, op
 COOKIE = "blackbox_web"
 LOG = logging.getLogger("blackbox.web")
 PRIVATE = {"Cache-Control": "private, no-store"}
+LOGIN_MAX_CONCURRENT = 2
+LOGIN_FAILURE_LIMIT = 10
+LOGIN_WINDOW_SECONDS = 60.0
+LOGIN_MAX_SOURCES = 1024
 
 
-def response(data, status=200):
-    return JSONResponse(data, status_code=status, headers=PRIVATE)
+class LoginGuard:
+    """保护 scrypt 登录入口：限制并发验证数与单来源失败速率，内存严格有界。"""
+
+    def __init__(
+        self,
+        *,
+        max_concurrent: int = LOGIN_MAX_CONCURRENT,
+        max_failures: int = LOGIN_FAILURE_LIMIT,
+        window_s: float = LOGIN_WINDOW_SECONDS,
+        max_sources: int = LOGIN_MAX_SOURCES,
+    ):
+        self.max_concurrent = max_concurrent
+        self.max_failures = max_failures
+        self.window_s = window_s
+        self.max_sources = max_sources
+        self._lock = Lock()
+        self._inflight = 0
+        self._failures: OrderedDict[str, list[float]] = OrderedDict()
+
+    def _prune_source_locked(self, source: str, now: float) -> list[float]:
+        cutoff = now - self.window_s
+        times = self._failures.get(source)
+        if not times:
+            self._failures.pop(source, None)
+            return []
+        kept = [t for t in times if t > cutoff]
+        if kept:
+            self._failures[source] = kept
+        else:
+            self._failures.pop(source, None)
+        return kept
+
+    def try_enter(self, source: str, *, now: float | None = None) -> int | None:
+        """允许进入返回 None；被限流或并发满时返回建议重试秒数（Retry-After >= 1）。"""
+        current = monotonic() if now is None else now
+        with self._lock:
+            kept = self._prune_source_locked(source, current)
+            if len(kept) >= self.max_failures:
+                retry_after = max(1, ceil(kept[0] + self.window_s - current))
+                return retry_after
+            if self._inflight >= self.max_concurrent:
+                return 1
+            self._inflight += 1
+            return None
+
+    def leave(self, source: str, *, success: bool, now: float | None = None):
+        current = monotonic() if now is None else now
+        with self._lock:
+            if self._inflight > 0:
+                self._inflight -= 1
+            if success:
+                self._failures.pop(source, None)
+                return
+            kept = self._prune_source_locked(source, current)
+            kept.append(current)
+            self._failures[source] = kept
+            self._failures.move_to_end(source)
+            if len(self._failures) > self.max_sources:
+                cutoff = current - self.window_s
+                for key in list(self._failures):
+                    if not any(t > cutoff for t in self._failures[key]):
+                        self._failures.pop(key, None)
+                while len(self._failures) > self.max_sources:
+                    self._failures.popitem(last=False)
+
+
+def response(data, status=200, *, extra_headers=None):
+    headers = dict(PRIVATE)
+    if extra_headers:
+        headers.update(extra_headers)
+    return JSONResponse(data, status_code=status, headers=headers)
 
 
 def actor_of(request):
@@ -81,7 +157,20 @@ async def session(request):
         actor, password = data.get("actor"), data.get("password")
         if not isinstance(actor, str) or not isinstance(password, str):
             raise HTTPException(400, "账号和密码须为文本")
-        token = await run_in_threadpool(request.app.state.accounts.login, actor, password)
+        source = request.client.host if request.client and request.client.host else "unknown"
+        guard = request.app.state.login_guard
+        retry_after = guard.try_enter(source)
+        if retry_after is not None:
+            return response(
+                {"ok": False, "message": "登录请求过于频繁，请稍后重试"},
+                429,
+                extra_headers={"Retry-After": str(retry_after)},
+            )
+        token = None
+        try:
+            token = await run_in_threadpool(request.app.state.accounts.login, actor, password)
+        finally:
+            guard.leave(source, success=bool(token))
         if not token:
             raise HTTPException(401, "账号或密码错误")
         result = response({"actor": actor})
@@ -296,6 +385,7 @@ def create_app(data_dir, *, collector=None):
     app.state.collector = collector
     app.state.history_lock = Lock()
     app.state.history_cache = {}
+    app.state.login_guard = LoginGuard()
     return app
 
 

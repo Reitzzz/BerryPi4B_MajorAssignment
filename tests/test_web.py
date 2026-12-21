@@ -224,3 +224,106 @@ class WebTests(unittest.TestCase):
         # 客户端非法查询参数仍返回 400
         self.fetch(f"trips/{good_id}/compare", "shipper", {"shock_g": 0.5}, status=400)
         self.fetch(f"trips/{good_id}/window?start=100&end=50", "shipper", status=400)
+
+    def test_login_rate_limit_concurrency_content_type_and_cookie_symmetry(self):
+        import asyncio
+        from http.cookiejar import CookieJar
+        from urllib.error import HTTPError
+        from urllib.request import HTTPCookieProcessor, Request, build_opener
+        from blackbox.web import LoginGuard
+
+        # 1. Content-Type 大小写无关（Application/JSON; charset=utf-8）与对称 delete_cookie
+        client = build_opener(HTTPCookieProcessor(CookieJar()))
+        req = Request(
+            f"http://127.0.0.1:{self.port}/api/session",
+            data=json.dumps({"actor": "shipper", "password": self.passwords["shipper"]}).encode(),
+            headers={"Content-Type": "Application/JSON; charset=utf-8"},
+            method="POST",
+        )
+        with client.open(req) as resp:
+            self.assertEqual(resp.status, 200)
+            set_cookie = resp.headers.get("Set-Cookie", "")
+            self.assertIn("HttpOnly", set_cookie)
+            self.assertIn("SameSite=strict", set_cookie.lower().replace("samesite=strict", "SameSite=strict"))
+            self.assertIn("Path=/", set_cookie)
+
+        del_req = Request(
+            f"http://127.0.0.1:{self.port}/api/session",
+            data=b"{}",
+            headers={"Content-Type": "APPLICATION/JSON"},
+            method="DELETE",
+        )
+        with client.open(del_req) as resp:
+            self.assertEqual(resp.status, 200)
+            del_cookie = resp.headers.get("Set-Cookie", "")
+            self.assertIn("httponly", del_cookie.lower())
+            self.assertIn("samesite=strict", del_cookie.lower())
+            self.assertIn("path=/", del_cookie.lower())
+
+        # HTTPS scope 下 DELETE /api/session 也必须带 Secure 属性
+        async def https_delete_cookie():
+            captured = []
+
+            async def recv():
+                return {"type": "http.request", "body": b"{}", "more_body": False}
+
+            async def send(msg):
+                if msg["type"] == "http.response.start":
+                    captured.extend(msg.get("headers", []))
+
+            scope = {
+                "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+                "method": "DELETE", "scheme": "https", "path": "/api/session", "raw_path": b"/api/session",
+                "query_string": b"", "client": ("127.0.0.1", 12345), "server": ("example.com", 443),
+                "headers": [(b"content-type", b"application/json")],
+            }
+            await self.app(scope, recv, send)
+            return [v.decode() for k, v in captured if k.lower() == b"set-cookie"]
+
+        https_cookies = asyncio.run(https_delete_cookie())
+        self.assertTrue(any("secure" in c.lower() and "httponly" in c.lower() for c in https_cookies), https_cookies)
+
+        # 2. LoginGuard 并发上限（2）与单来源 10 次/60s 失败限流 + 内存有界淘汰
+        g = LoginGuard(max_concurrent=2, max_failures=3, window_s=60.0, max_sources=3)
+        self.assertIsNone(g.try_enter("10.0.0.1", now=100.0))
+        self.assertIsNone(g.try_enter("10.0.0.2", now=100.0))
+        self.assertEqual(g.try_enter("10.0.0.3", now=100.0), 1)
+        g.leave("10.0.0.1", success=False, now=100.0)
+        g.leave("10.0.0.2", success=False, now=100.0)
+        for t in (101.0, 102.0):
+            self.assertIsNone(g.try_enter("10.0.0.1", now=t))
+            g.leave("10.0.0.1", success=False, now=t)
+        retry_after = g.try_enter("10.0.0.1", now=103.0)
+        self.assertIsNotNone(retry_after)
+        self.assertGreaterEqual(retry_after, 57)
+        # 超过 max_sources=3 时淘汰旧来源
+        for ip in ("10.0.0.4", "10.0.0.5", "10.0.0.6"):
+            self.assertIsNone(g.try_enter(ip, now=104.0))
+            g.leave(ip, success=False, now=104.0)
+        self.assertLessEqual(len(g._failures), 3)
+
+        # 3. 端到端 HTTP 限流：伪造 X-Forwarded-For 无法绕过基于 client.host 的限流
+        self.app.state.login_guard = LoginGuard(max_concurrent=2, max_failures=3, window_s=60.0)
+        try:
+            for i in range(3):
+                bad = Request(
+                    f"http://127.0.0.1:{self.port}/api/session",
+                    data=json.dumps({"actor": "shipper", "password": "wrong"}).encode(),
+                    headers={"Content-Type": "application/json", "X-Forwarded-For": f"198.51.100.{i + 1}"},
+                    method="POST",
+                )
+                with self.assertRaises(HTTPError) as ctx:
+                    client.open(bad)
+                self.assertEqual(ctx.exception.code, 401)
+            blocked = Request(
+                f"http://127.0.0.1:{self.port}/api/session",
+                data=json.dumps({"actor": "shipper", "password": self.passwords["shipper"]}).encode(),
+                headers={"Content-Type": "application/json", "X-Forwarded-For": "203.0.113.9"},
+                method="POST",
+            )
+            with self.assertRaises(HTTPError) as ctx:
+                client.open(blocked)
+            self.assertEqual(ctx.exception.code, 429)
+            self.assertTrue(int(ctx.exception.headers.get("Retry-After", "0")) >= 1)
+        finally:
+            self.app.state.login_guard = LoginGuard()
