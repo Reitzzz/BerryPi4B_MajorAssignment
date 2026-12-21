@@ -1736,5 +1736,108 @@ class CloudCoreTests(unittest.TestCase):
         self.assertEqual(act_meta_hits, [5000, 5100, 5200, 5300])
 
 
+    def test_partial_two_db_commit_retry_keeps_events_incomplete_and_blocks_approval(self):
+        """trip.sqlite 提交成功但 trip_sync 写入失败后，同版本重试不得从旧内存版本继承 events_complete=True。"""
+        store = CloudStore(self.cloud_dir, self.secret, online_timeout_s=5.0)
+        tid = "TR-" + "d4" * 16
+        base_trip = {
+            "id": tid, "name": "双库部分提交", "source": "simulator", "status": "RUNNING",
+            "scenario": "manual",
+            "settings_json": json.dumps({"receiver_id": "receiver_a", "request_ttl_ms": 300000}),
+            "shipment_json": json.dumps({"task": "PARTIAL", "instrument": "IMU", "notes": ""}),
+            "sign_requested": 1, "request_ms": 1000, "risk_ms": None,
+        }
+        # 初始完整版本 1500ms：允许远程审批
+        store.heartbeat("pi4b-01", {
+            "mode": "simulator", "collector_available": True, "lid_closed": True,
+            "monitoring": {"trip_id": tid, "t_ms": 1500, "request_ms": 1000, "risk_ms": None},
+        })
+        store.sync_trip("pi4b-01", {
+            "trip": dict(base_trip, last_t_ms=1500), "events": [], "diagnostics": [], "events_complete": True,
+        })
+        self.assertIsNone(store.status_for_actor("receiver_a")["approval_block_reason"])
+
+        # 心跳推进到 2000ms；首批 500/501 诊断在 trip.sqlite 提交后注入一次 trip_sync 写入失败
+        store.heartbeat("pi4b-01", {
+            "mode": "simulator", "collector_available": True, "lid_closed": True,
+            "monitoring": {"trip_id": tid, "t_ms": 2000, "request_ms": 1000, "risk_ms": None},
+        })
+        orig_open_state = store._open_state
+        injected = {"failed": False}
+
+        class FailingStateProxy:
+            def __init__(self, conn):
+                self._conn = conn
+
+            def execute(self, sql, params=()):
+                if not injected["failed"] and "INSERT INTO trip_sync" in sql:
+                    injected["failed"] = True
+                    raise sqlite3.OperationalError("simulated trip_sync failure")
+                return self._conn.execute(sql, params)
+
+            def __enter__(self):
+                self._conn.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self._conn.__exit__(*args)
+
+            def close(self):
+                return self._conn.close()
+
+            def __getattr__(self, name):
+                return getattr(self._conn, name)
+
+        first_batch_diags = [{"t_ms": i, "detail_json": "{}"} for i in range(500)]
+        with patch.object(store, "_open_state", side_effect=lambda: FailingStateProxy(orig_open_state())):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "simulated trip_sync failure"):
+                store.sync_trip("pi4b-01", {
+                    "trip": dict(base_trip, last_t_ms=2000),
+                    "events": [],
+                    "diagnostics": first_batch_diags,
+                    "events_complete": False,
+                })
+        self.assertTrue(injected["failed"])
+        with closing(open_readonly(trip_path(self.cloud_dir, tid))) as db:
+            self.assertEqual(db.execute("SELECT last_t_ms FROM trip WHERE id=?", (tid,)).fetchone()[0], 2000)
+        self.assertEqual(store._meta_progress[("pi4b-01", tid)][0], 1500)
+
+        # 介于 mem_ver(1500) 与 db_ver(2000) 之间的迟到旧完整批次不得推进进度
+        store.sync_trip("pi4b-01", {
+            "trip": dict(base_trip, last_t_ms=1800), "events": [], "diagnostics": [], "events_complete": True,
+        })
+        self.assertEqual(store._meta_progress[("pi4b-01", tid)][0], 1500)
+
+        # 以同一版本 2000ms 重试首批（events_complete=False）：必须停审且零派发、零命令日志
+        store.sync_trip("pi4b-01", {
+            "trip": dict(base_trip, last_t_ms=2000),
+            "events": [],
+            "diagnostics": first_batch_diags,
+            "events_complete": False,
+        })
+        self.assertEqual(store._meta_progress[("pi4b-01", tid)][0], 2000)
+        self.assertFalse(store._meta_progress[("pi4b-01", tid)][1])
+        st_retry = store.status_for_actor("receiver_a")
+        self.assertEqual(st_retry["approval_block_reason"], "events_incomplete")
+        self.assertEqual(st_retry["approval_valid_for_ms"], 0)
+        res_grant = store.relay_approval("receiver_a", "grant", {"trip_id": tid, "request_ms": 1000, "risk_ms": None})
+        self.assertFalse(res_grant["ok"])
+        self.assertTrue(res_grant["unavailable"])
+        self.assertFalse(res_grant["outcome_unknown"])
+        self.assertEqual(res_grant["approval_block_reason"], "events_incomplete")
+        with closing(store._open_state()) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM command_log").fetchone()[0], 0)
+
+        # 最后一批诊断到达（events_complete=True）后恢复可审
+        store.sync_trip("pi4b-01", {
+            "trip": dict(base_trip, last_t_ms=2000),
+            "events": [],
+            "diagnostics": [{"t_ms": 500, "detail_json": "{}"}],
+            "events_complete": True,
+        })
+        st_done = store.status_for_actor("receiver_a")
+        self.assertIsNone(st_done["approval_block_reason"])
+        self.assertGreater(st_done["approval_valid_for_ms"], 0)
+
 if __name__ == "__main__":
     unittest.main()

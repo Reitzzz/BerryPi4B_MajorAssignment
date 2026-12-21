@@ -725,18 +725,19 @@ class CloudStore:
             else:
                 prev_t, prev_complete, prev_req, prev_risk, prev_st, prev_ev, prev_mono = prev_meta
                 mem_ver = (1 if prev_st != "RUNNING" else 0, -1 if prev_t is None else prev_t)
-                base_ver = max(mem_ver, db_ver) if db_ver is not None else mem_ver
-                if in_ver < base_ver:
+                min_accepted_ver = max(mem_ver, db_ver) if db_ver is not None else mem_ver
+                if in_ver < min_accepted_ver:
                     # 迟到旧批次不得改写新版本的事件完整度、审批快照或新鲜度
                     self._meta_progress[meta_key] = (
                         prev_t, prev_complete, prev_req, prev_risk, prev_st, max(prev_ev, max_event_id), prev_mono,
                     )
-                elif in_ver > base_ver:
+                elif in_ver > mem_ver:
+                    # 传入版本高于内存已接受版本（含双库部分提交后 in_ver == db_ver 的重试），必须采用本批自身的 events_complete
                     self._meta_progress[meta_key] = (
                         eff_last_t, events_complete, eff_req, eff_risk, eff_status, max(prev_ev, max_event_id), meta_now,
                     )
                 else:
-                    # 同版本批次仅允许 events_complete 单向 False -> True，禁止回退；重复完整批次不刷新新鲜度
+                    # 仅当传入版本与内存已接受版本相同时，允许 events_complete 单向 False -> True；重复完整批次不刷新新鲜度
                     next_complete = prev_complete or events_complete
                     progressed = (
                         eff_req != prev_req
