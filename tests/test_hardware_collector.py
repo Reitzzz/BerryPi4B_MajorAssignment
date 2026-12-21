@@ -63,6 +63,58 @@ class HardwareCollectorTest(unittest.TestCase):
         self.assertTrue(reply.result(timeout=1)["ok"])
         return trip_id
 
+    def test_self_check_reads_idle_inputs_without_consuming_active_samples(self):
+        accounts = SimpleNamespace(identify=lambda token: token)
+        self.assertEqual(decode_request({"action": "self_check", "token": "shipper"}, accounts).action,
+                         "self_check")
+        with self.assertRaises(Rejected):
+            decode_request({"action": "self_check", "token": "visitor"}, accounts)
+        self.worker.publish(22.5, self.now)
+        self.imu.read.side_effect = OSError("I2C")
+        result = self.command("self_check").result()
+        self.assertEqual(result["errors"], {"imu_error": "I2C"})
+        self.assertEqual(result["temp_c"], 22.5)
+        self.assertTrue(result["lid_closed"])
+        self.imu.read.side_effect = None
+        trip_id = self.start()
+        self.worker.publish(23, self.now)
+        self.assertFalse(self.command("self_check").result()["ok"])
+        result = self.command("status").result()["monitoring"]
+        self.assertEqual(result["trip_id"], trip_id)
+        self.assertEqual(result["sensors"]["temperature"]["state"], "online")
+        self.assertEqual(result["baseline_samples"], 1)
+        self.assertGreater(result["reference_samples"], 0)
+        self.assertNotIn("monitoring", self.command("status", "visitor").result())
+
+    def test_idle_check_reports_expired_reading(self):
+        self.worker.publish(22, self.now - 2)
+        result = self.command("self_check").result()
+        self.assertIsNone(result["temp_c"])
+        self.assertIn("超过", result["errors"]["temperature_error"])
+
+    def test_status_stops_showing_permit_during_archive(self):
+        self.start()
+        self.button = True
+        for _ in range(8):
+            self.tick()
+        self.assertTrue(self.command("grant", "receiver_a").result(timeout=3)["ok"])
+        self.assertGreater(self.command("status").result()["monitoring"]["grant_remaining_ms"], 0)
+        started, release = Event(), Event()
+
+        def hold_archive(*args, **kwargs):
+            started.set()
+            release.wait(5)
+
+        with patch("blackbox.storage.archive_trip", side_effect=hold_archive):
+            writer = self.collector.active.writer
+            self.command("end")
+            try:
+                self.assertTrue(started.wait(3))
+                self.assertNotIn("monitoring", self.command("status").result())
+            finally:
+                release.set()
+                writer.finished.result(timeout=5)
+
     def test_idle_only_reads_lid_and_start_samples_imu_in_same_tick(self):
         self.imu.read.assert_not_called()
         for _ in range(50):

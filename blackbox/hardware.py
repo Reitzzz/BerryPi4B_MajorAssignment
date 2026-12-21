@@ -166,6 +166,34 @@ class TemperatureWorker:
                 self.overwritten += 1
             self.pending = value, completed, error
 
+    @staticmethod
+    def _format_reading(pending, overwritten, now, started):
+        if pending is None:
+            return None, {}
+        value, completed, error = pending
+        delay = (now - completed) * 1000
+        if started is not None and completed < started:
+            error = "转换在本趟开始前完成"
+        elif delay > 1000:
+            error = "转换结果超过一个采样周期"
+        diagnostic = {"temperature_delay_ms": round(delay, 3), "temperature_overwritten": overwritten}
+        if started is not None:
+            diagnostic["temperature_completed_ms"] = round((completed - started) * 1000, 3)
+        if error:
+            diagnostic["temperature_error"] = error
+        return None if error else value, diagnostic
+
+    def peek(self, now, started=None):
+        """非消费读取最近一次温度转换，供发运前自检连续查询而不吞掉主采样值。"""
+        if self.failure is not None:
+            raise RuntimeError("温度采集线程异常退出") from self.failure
+        with self.lock:
+            if self.pending is not None and self.pending[1] > now:
+                return None, {}
+            pending = self.pending
+            overwritten = self.overwritten
+        return self._format_reading(pending, overwritten, now, started)
+
     def take(self, now, started):
         if self.failure is not None:
             raise RuntimeError("温度采集线程异常退出") from self.failure
@@ -174,19 +202,7 @@ class TemperatureWorker:
                 return None, {}
             pending, self.pending = self.pending, None
             overwritten, self.overwritten = self.overwritten, 0
-        if pending is None:
-            return None, {}
-        value, completed, error = pending
-        delay = (now - completed) * 1000
-        if completed < started:
-            error = "转换在本趟开始前完成"
-        elif delay > 1000:
-            error = "转换结果超过一个采样周期"
-        diagnostic = {"temperature_completed_ms": round((completed - started) * 1000, 3),
-                      "temperature_delay_ms": round(delay, 3), "temperature_overwritten": overwritten}
-        if error:
-            diagnostic["temperature_error"] = error
-        return None if error else value, diagnostic
+        return self._format_reading(pending, overwritten, now, started)
 
     def run(self):
         try:

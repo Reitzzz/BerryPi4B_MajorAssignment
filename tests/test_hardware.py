@@ -178,6 +178,21 @@ class SensorTest(unittest.TestCase):
             release.set()
             worker.close()
 
+    def test_temperature_worker_peek_is_non_consuming_and_take_still_receives_value(self):
+        worker = TemperatureWorker(lambda: 23.5, clock=lambda: 10.0)
+        worker.publish(23.5, 10.0, None)
+        v1, d1 = worker.peek(10.2, started=None)
+        v2, d2 = worker.peek(10.3, started=None)
+        self.assertEqual(v1, 23.5)
+        self.assertEqual(v2, 23.5)
+        self.assertNotIn("temperature_error", d1)
+        self.assertNotIn("temperature_error", d2)
+        # 消费读取仍能拿到这次温度读数，之后再 take 才清空
+        v3, _ = worker.take(10.4, started=None)
+        v4, _ = worker.take(10.5, started=None)
+        self.assertEqual(v3, 23.5)
+        self.assertIsNone(v4)
+
 
 class GPIOTest(unittest.TestCase):
     def test_gpio_polarity_exclusive_request_off_and_release(self):
